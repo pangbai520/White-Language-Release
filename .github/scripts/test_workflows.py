@@ -122,6 +122,32 @@ class History(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "all requested platform assets"):
             plan.choose_seed(self.repo, final, [self.release("v0.3.6")], ["windows-x64"])
 
+    def test_explicit_seed_is_used_instead_of_a_closer_one(self):
+        self.change("src/wlc.wl", "new stable")
+        self.git("tag", "v0.3.7")
+        final = self.change("src/wlc.wl", "untagged candidate")
+        releases = [self.release("v0.3.6"), self.release("v0.3.7")]
+        self.assertEqual(plan.choose_seed(self.repo, final, releases, ["linux-x64"], "v0.3.6"),
+                         ("v0.3.6", self.base, final))
+        releases[0]["draft"] = True
+        with self.assertRaisesRegex(ValueError, "published stable ancestor"):
+            plan.choose_seed(self.repo, final, releases, ["linux-x64"], "v0.3.6")
+
+    def test_seed_asset_digest_covers_the_exact_download_name(self):
+        archive = self.repo / "whitelang-linux-x64-0.3.6.tar.gz"
+        archive.write_bytes(b"seed archive")
+        digest = "sha256:" + hashlib.sha256(b"seed archive").hexdigest()
+        release = self.release("v0.3.6")
+        release["assets"][0]["digest"] = digest
+        release["assets"].append(dict(name="whitelang-linux-x64-0.3.5.tar.gz", digest="invalid"))
+        digests = plan.asset_digests([release], "v0.3.6", ["linux-x64"])
+        self.assertEqual(digests, {"linux-x64": digest})
+        self.assertEqual(plan.verify_asset(archive, digests["linux-x64"]), digest)
+        self.assertEqual(plan.verify_asset(archive, None), digest)
+        archive.write_bytes(b"different seed")
+        with self.assertRaisesRegex(ValueError, "does not match its published digest"):
+            plan.verify_asset(archive, digest)
+
     def test_paginated_json_arrays_and_objects(self):
         values = [dict(tag_name="v0.3.6"), dict(tag_name="v0.3.7")]
         for data in (json.dumps(values), "\n".join(map(json.dumps, values)),
@@ -157,7 +183,8 @@ class History(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"Invalid bootstrap commit", result.stdout)
 
-    def select_targets(self, event="workflow_dispatch", tag="v0.3.8-alpha1"):
+    def select_targets(self, event="workflow_dispatch", tag="v0.3.8-alpha1", operation="repair",
+                       source="", seed="", ref=None):
         bash = bash_program()
         if not bash:
             self.skipTest("Bash is unavailable")
@@ -166,9 +193,11 @@ class History(unittest.TestCase):
                           workflow, re.DOTALL)
         self.assertIsNotNone(match)
         output = self.repo / ("outputs-" + event)
-        env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF="refs/tags/" + tag,
-                   GITHUB_REF_NAME=tag, REQUESTED_OPERATION="repair", REQUESTED_TAG=tag,
-                   REQUESTED_PLATFORM="all", GITHUB_OUTPUT=output.as_posix())
+        output.unlink(missing_ok=True)
+        env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref or "refs/tags/" + tag,
+                   GITHUB_REF_NAME=tag, REQUESTED_OPERATION=operation, REQUESTED_TAG=tag,
+                   REQUESTED_PLATFORM="all", REQUESTED_SOURCE=source, REQUESTED_SEED=seed,
+                   GITHUB_OUTPUT=output.as_posix())
         result = subprocess.run([bash, "-e", "-s"], input=textwrap.dedent(match.group(1)).encode(),
                                 env=env, cwd=self.repo, capture_output=True, timeout=15)
         values = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
@@ -193,6 +222,37 @@ class History(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(outputs, {})
         self.assertIn(b"valid release_tag is required", result.stdout)
+
+    def test_candidate_uses_sha_and_native_packaging_without_publish(self):
+        source = self.change("src/wlc.wl", "untagged candidate")
+        result, outputs = self.select_targets(operation="candidate", source=source.upper(), seed="v0.3.6")
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual(outputs["source_ref"], source)
+        self.assertEqual(outputs["seed_tag"], "v0.3.6")
+        self.assertEqual(outputs["version"], "0.0.0-candidate." + source[:12])
+        for key in ("publish", "full_release", "build_armv7"):
+            self.assertEqual(outputs[key], "false")
+        self.assertEqual(outputs["candidate"], "true")
+        runners = {row["os_name"]: row["runner"] for row in json.loads(outputs["matrix"])}
+        self.assertEqual(set(runners), {"windows-x64", "linux-x64", "linux-arm64"})
+        self.assertEqual(runners["linux-arm64"], "ubuntu-24.04-arm")
+
+    def test_candidate_requires_a_full_sha_and_stable_seed(self):
+        for source, seed, message in (("linker", "v0.3.6", b"full source_sha"),
+                                      ("a" * 40, "v0.3.6-alpha", b"stable bootstrap_tag"),
+                                      ("a" * 40, "", b"stable bootstrap_tag")):
+            result, outputs = self.select_targets(operation="candidate", source=source, seed=seed)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(outputs, {})
+            self.assertIn(message, result.stdout)
+
+    def test_main_push_and_r2_sync_do_not_build_or_publish(self):
+        for event, operation in (("push", "candidate"), ("workflow_dispatch", "sync-r2")):
+            result, outputs = self.select_targets(event=event, operation=operation, ref="refs/heads/main")
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+            self.assertEqual(outputs["matrix"], "[]")
+            self.assertEqual(outputs["publish"], "false")
+            self.assertEqual(outputs["candidate"], "false")
 
 
 class Deadlines(unittest.TestCase):
@@ -501,7 +561,7 @@ class Diagnostics(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         root = Path(self.directory.name)
         self.validation = machine.Validation(SimpleNamespace(source=root, wlc=root / "wlc",
-            artifacts=root / "logs", std_root=root, clang=root / "clang", levels=["-O0"]))
+            artifacts=root / "logs", std_root=root, clang=root / "clang", linker=None, levels=["-O0"]))
         self.source = root / "test.wl"
         self.source.write_text('// Expected Error: "RuntimeError: bounds"\n', encoding="utf-8")
         (self.validation.out / ("machine-diagnostic" + self.validation.suffix)).touch()
@@ -609,7 +669,14 @@ class CompilerCheckpoint(unittest.TestCase):
         saved = workflow.index('      - name: Cache the completed compiler')
         self.assertLess(saved, workflow.index('      - name: "[Windows] Prepare C FFI host"'))
         self.assertLess(saved, workflow.index('      - name: Run language, integration'))
-        self.assertEqual(workflow.count("&& steps.restore-compiler.outputs.cache-hit != 'true'"), 3)
+        for name in ('Resume repair from an ancestor snapshot', '"[Windows] Bootstrap Compiler & Build Runtime"',
+                     '"[Unix] Bootstrap Compiler & Build Runtime"'):
+            start = workflow.index(f"      - name: {name}\n")
+            self.assertIn("&& steps.restore-compiler.outputs.cache-hit != 'true'", workflow[start:].splitlines()[1])
+        for name in ("Restore completed compiler bootstrap", "Keep the completed bootstrap before testing",
+                     "Cache the completed compiler", "Store bootstrap snapshots"):
+            start = workflow.index(f"      - name: {name}\n")
+            self.assertIn("env.CANDIDATE != 'true'", workflow[start:].splitlines()[1])
         self.assertIn("      - name: Store bootstrap snapshots\n        if: always()", workflow)
         self.assertLess(workflow.index('      - name: "[Windows x32] Configure the target linker"'),
                         workflow.index('      - name: Restore completed compiler bootstrap'))

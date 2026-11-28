@@ -14,6 +14,7 @@ on:
         options:
           - repair
           - sync-r2
+          - candidate
         default: repair
       release_tag:
         description: Release tag to repair (v0.X.X)
@@ -21,6 +22,14 @@ on:
         required: false
       source_run_id:
         description: Failed run to recover artifacts from (single-platform repairs only, optional)
+        type: string
+        required: false
+      source_sha:
+        description: Full whitelanguage/white commit SHA for a candidate build
+        type: string
+        required: false
+      bootstrap_tag:
+        description: Published stable bootstrap release for a candidate build
         type: string
         required: false
       platform:
@@ -40,7 +49,7 @@ on:
 
 permissions:
   actions: read
-  contents: write
+  contents: read
 
 jobs:
   prepare-release:
@@ -53,9 +62,11 @@ jobs:
       platform: ${{ steps.config.outputs.platform }}
       build_armv7: ${{ steps.config.outputs.build_armv7 }}
       publish: ${{ steps.config.outputs.publish }}
+      candidate: ${{ steps.config.outputs.candidate }}
       full_release: ${{ steps.config.outputs.full_release }}
       prerelease: ${{ steps.config.outputs.prerelease }}
       bootstrap_tag: ${{ steps.bootstrap.outputs.bootstrap_tag }}
+      seed_asset_digests: ${{ steps.bootstrap.outputs.seed_asset_digests }}
       source_base_commit: ${{ steps.bootstrap.outputs.source_base_commit }}
       target_commit: ${{ steps.bootstrap.outputs.target_commit }}
     steps:
@@ -66,9 +77,14 @@ jobs:
           REQUESTED_OPERATION: ${{ inputs.operation }}
           REQUESTED_TAG: ${{ inputs.release_tag }}
           REQUESTED_PLATFORM: ${{ inputs.platform }}
+          REQUESTED_SOURCE: ${{ inputs.source_sha }}
+          REQUESTED_SEED: ${{ inputs.bootstrap_tag }}
         run: |
           all_targets='[{"os_name":"windows-x64","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x64-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-x86_64.zip","archive_name":"llvm.zip","target_arch":"x86_64","package_arch":"x64","windows_target_dir":"x86_64-w64-mingw32"},{"os_name":"windows-x32","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x32-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-i686.zip","archive_name":"llvm.zip","target_arch":"i686","package_arch":"x32","windows_target_dir":"i686-w64-mingw32"},{"os_name":"macos-arm64","runner":"macos-14","artifact":"whitelang-macos-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"macOS-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"},{"os_name":"macos-x64","runner":"macos-15-intel","artifact":"whitelang-macos-x64.tar.gz","archive_name":"llvm.tar.xz","target_arch":"x86_64","reuse_toolchain":true},{"os_name":"linux-x64","runner":"ubuntu-latest","artifact":"whitelang-linux-x64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-X64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"x86_64"},{"os_name":"linux-x86","runner":"ubuntu-latest","artifact":"whitelang-linux-x86.tar.gz","archive_name":"llvm.tar.xz","target_arch":"i686","reuse_toolchain":true},{"os_name":"linux-arm64","runner":"ubuntu-24.04-arm","artifact":"whitelang-linux-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"}]'
 
+          candidate=false
+          source_ref=""
+          seed_tag=""
           if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
             release_tag="$GITHUB_REF_NAME"
             platform=all
@@ -100,6 +116,25 @@ jobs:
               build_armv7=false
             fi
             publish=true
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$REQUESTED_OPERATION" = candidate ]; then
+            if [[ ! "$REQUESTED_SOURCE" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "::error::A full source_sha is required for a candidate build."
+              exit 1
+            fi
+            if [[ ! "$REQUESTED_SEED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::A stable bootstrap_tag is required for a candidate build."
+              exit 1
+            fi
+            source_ref="${REQUESTED_SOURCE,,}"
+            seed_tag="$REQUESTED_SEED"
+            # The package builders need a version string, the source checkout uses the SHA.
+            release_tag="v0.0.0-candidate.${source_ref:0:12}"
+            platform=all
+            matrix=$(printf '%s\n' "$all_targets" | python -c 'import json, sys; print(json.dumps([row for row in json.load(sys.stdin) if row["os_name"] in ("windows-x64", "linux-x64", "linux-arm64")], separators=(",", ":")))')
+            build_armv7=false
+            publish=false
+            full_release=false
+            candidate=true
           else
             release_tag=""
             platform=none
@@ -115,47 +150,54 @@ jobs:
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "source_ref=${source_ref:-$release_tag}" >> "$GITHUB_OUTPUT"
+          echo "seed_tag=$seed_tag" >> "$GITHUB_OUTPUT"
           echo "version=${release_tag#v}" >> "$GITHUB_OUTPUT"
           echo "platform=$platform" >> "$GITHUB_OUTPUT"
           echo "build_armv7=$build_armv7" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
           echo "full_release=$full_release" >> "$GITHUB_OUTPUT"
           version_core=${release_tag%%+*}
           if [[ "$version_core" == *-* ]]; then prerelease=true; else prerelease=false; fi
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release scripts
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.matrix != '[]'
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.matrix != '[]'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Checkout source history
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.matrix != '[]'
         uses: actions/checkout@v4
         with:
           repository: whitelanguage/white
-          ref: ${{ steps.config.outputs.release_tag }}
+          ref: ${{ steps.config.outputs.source_ref }}
           path: source_repo
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Test release helpers
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.matrix != '[]'
         run: |
           python .github/scripts/test_workflows.py -v
           python .github/scripts/test_bootstrap_resume.py -v
 
       - name: Select a compatible published bootstrap
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.matrix != '[]'
         id: bootstrap
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_TAG: ${{ steps.config.outputs.release_tag }}
+          SOURCE_REF: ${{ steps.config.outputs.source_ref }}
+          SEED_TAG: ${{ steps.config.outputs.seed_tag }}
           TARGET_MATRIX: ${{ steps.config.outputs.matrix }}
           BUILD_ARMV7: ${{ steps.config.outputs.build_armv7 }}
         run: |
@@ -163,8 +205,8 @@ jobs:
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
           platforms=$(printf '%s' "$TARGET_MATRIX" | jq -r 'map(.os_name) | join(",")')
           if [ "$BUILD_ARMV7" = true ]; then platforms="$platforms,linux-armv7"; fi
-          python .github/scripts/bootstrap-plan.py select --source source_repo --target "$TARGET_TAG" \
-            --releases releases.json --platforms "$platforms" \
+          python .github/scripts/bootstrap-plan.py select --source source_repo --target "$SOURCE_REF" \
+            --releases releases.json --platforms "$platforms" --seed-tag "$SEED_TAG" \
             --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
   warm-llvm-cache:
@@ -244,8 +286,10 @@ jobs:
       TARGET_REF: ${{ needs.prepare-release.outputs.release_tag }}
       VERSION_NO_V: ${{ needs.prepare-release.outputs.version }}
       BOOTSTRAP_TAG: ${{ needs.prepare-release.outputs.bootstrap_tag }}
+      SEED_ASSET_DIGESTS: ${{ needs.prepare-release.outputs.seed_asset_digests }}
       SOURCE_BASE_COMMIT: ${{ needs.prepare-release.outputs.source_base_commit }}
       TARGET_COMMIT: ${{ needs.prepare-release.outputs.target_commit }}
+      CANDIDATE: ${{ needs.prepare-release.outputs.candidate }}
 
     strategy:
       fail-fast: false
@@ -255,6 +299,8 @@ jobs:
     steps:
       - name: Checkout Builder Repo
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up validation Python
         uses: actions/setup-python@v5
@@ -268,6 +314,7 @@ jobs:
           path: 'source_repo'
           ref: ${{ env.TARGET_COMMIT }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Remove Blacklisted Folders
         shell: bash
@@ -498,6 +545,7 @@ jobs:
           cp "$LLVM_HOME/bin/i686-pc-windows-msvc.cfg" "$LLVM_HOME/bin/i686-pc-windows-msvc-clang.cfg"
 
       - name: Restore completed compiler bootstrap
+        if: env.CANDIDATE != 'true'
         id: restore-compiler
         uses: actions/cache/restore@v4
         with:
@@ -542,10 +590,19 @@ jobs:
 
           echo "Bootstrapping from previous release: $PREV_TAG"
           if [ ! -f boot_env/bin/wlc.exe ]; then
-            gh release download "$PREV_TAG" -R ${{ github.repository }} --pattern "WhiteLanguage-Windows-${{ matrix.package_arch }}-Portable-*.zip" --dir boot_dl --clobber
+            SEED_ASSET="WhiteLanguage-Windows-${{ matrix.package_arch }}-Portable-*.zip"
+            if [ "$CANDIDATE" = true ]; then
+              SEED_ASSET="WhiteLanguage-Windows-${{ matrix.package_arch }}-Portable-${PREV_TAG#v}.zip"
+            fi
+            gh release download "$PREV_TAG" -R ${{ github.repository }} --pattern "$SEED_ASSET" --dir boot_dl --clobber
+            if [ "$CANDIDATE" = true ]; then
+              python .github/scripts/bootstrap-plan.py verify-asset --archive "boot_dl/$SEED_ASSET" \
+                --platform "${{ matrix.os_name }}" --digests "$SEED_ASSET_DIGESTS" --summary "$GITHUB_STEP_SUMMARY"
+            fi
             unzip -q boot_dl/*.zip -d boot_env
           fi
           rm -f boot_dl/*.zip
+          if [ "$CANDIDATE" = true ]; then unset GH_TOKEN; fi
 
           if [ "${{ matrix.os_name }}" == "windows-x32" ]; then
             for LLVM_HOME in release_pkg/tools/llvm boot_env/tools/llvm; do
@@ -738,7 +795,7 @@ jobs:
                 rm -rf ../release_pkg/runtime
               fi
               cp -r std/* ../release_pkg/std/
-            else
+            elif [ "$CANDIDATE" != true ]; then
               SNAP_NAME="${{ matrix.os_name }}-${VERSION_NO_V}-snapshot-${SHORT_SHA}"
               python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-resume.py" snapshot \
                 --package "$ACTIVE_ENV" --archive "$GITHUB_WORKSPACE/Output_Snapshots/${SNAP_NAME}.zip" \
@@ -747,7 +804,7 @@ jobs:
             python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-workspace.py" retire --root "$GITHUB_WORKSPACE" --env "$PREVIOUS_ENV" --active "$ACTIVE_ENV"
             python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-workspace.py" report --root "$GITHUB_WORKSPACE"
           done
-          git checkout ${{ env.TARGET_REF }}
+          git checkout --detach "$TARGET_COMMIT"
           stamp_release_metadata
 
           echo "================================================"
@@ -835,10 +892,19 @@ jobs:
 
           echo "Bootstrapping from previous release: $PREV_TAG"
           if [ ! -f boot_env/bin/wlc ]; then
-            gh release download "$PREV_TAG" -R ${{ github.repository }} --pattern "whitelang-${{ matrix.os_name }}-*.tar.gz" --dir boot_dl --clobber
+            SEED_ASSET="whitelang-${{ matrix.os_name }}-*.tar.gz"
+            if [ "$CANDIDATE" = true ]; then
+              SEED_ASSET="whitelang-${{ matrix.os_name }}-${PREV_TAG#v}.tar.gz"
+            fi
+            gh release download "$PREV_TAG" -R ${{ github.repository }} --pattern "$SEED_ASSET" --dir boot_dl --clobber
+            if [ "$CANDIDATE" = true ]; then
+              python .github/scripts/bootstrap-plan.py verify-asset --archive "boot_dl/$SEED_ASSET" \
+                --platform "${{ matrix.os_name }}" --digests "$SEED_ASSET_DIGESTS" --summary "$GITHUB_STEP_SUMMARY"
+            fi
             tar -xzf boot_dl/*.tar.gz -C boot_env
           fi
           rm -f boot_dl/*.tar.gz
+          if [ "$CANDIDATE" = true ]; then unset GH_TOKEN; fi
 
           if [[ "${{ matrix.os_name }}" == macos-* ]]; then
             # Every generation must use the checked compiler/linker pair,
@@ -1023,7 +1089,7 @@ jobs:
                 rm -rf ../release_pkg/runtime
               fi
               cp -r std/* ../release_pkg/std/
-            else
+            elif [ "$CANDIDATE" != true ]; then
               SNAP_NAME="${{ matrix.os_name }}-${VERSION_NO_V}-snapshot-${SHORT_SHA}"
               python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-resume.py" snapshot \
                 --package "$ACTIVE_ENV" --archive "$GITHUB_WORKSPACE/Output_Snapshots/${SNAP_NAME}.tar.gz" \
@@ -1032,7 +1098,7 @@ jobs:
             python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-workspace.py" retire --root "$GITHUB_WORKSPACE" --env "$PREVIOUS_ENV" --active "$ACTIVE_ENV"
             python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-workspace.py" report --root "$GITHUB_WORKSPACE"
           done
-          git checkout ${{ env.TARGET_REF }}
+          git checkout --detach "$TARGET_COMMIT"
           stamp_release_metadata
 
           echo "================================================"
@@ -1107,20 +1173,21 @@ jobs:
           fi
 
       - name: Keep the completed bootstrap before testing
-        if: steps.restore-compiler.outputs.cache-hit != 'true'
+        if: env.CANDIDATE != 'true' && steps.restore-compiler.outputs.cache-hit != 'true'
         shell: bash
         run: |
           python .github/scripts/compiler-checkpoint.py save --package release_pkg --checkpoint .bootstrap-checkpoint \
             --commit "$TARGET_COMMIT" --platform "${{ matrix.os_name }}" --version "$TARGET_REF"
 
       - name: Cache the completed compiler
-        if: steps.restore-compiler.outputs.cache-hit != 'true'
+        if: env.CANDIDATE != 'true' && steps.restore-compiler.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .bootstrap-checkpoint
           key: ${{ steps.restore-compiler.outputs.cache-primary-key }}
 
       - name: Store compiler checkpoint
+        if: env.CANDIDATE != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: compiler-${{ matrix.os_name }}
@@ -1129,6 +1196,7 @@ jobs:
           retention-days: 7
 
       - name: Keep the final compiler as a repair seed
+        if: env.CANDIDATE != 'true'
         shell: bash
         run: |
           SHORT_SHA=$(git -C source_repo rev-parse --short "$TARGET_COMMIT")
@@ -1446,12 +1514,16 @@ jobs:
           echo "All FFI tests passed."
 
       - name: Validate experimental machine backend
-        if: matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64'
+        if: env.CANDIDATE == 'true' || matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64'
         timeout-minutes: 75
         shell: bash
         run: |
           set -euo pipefail
           if [ ! -f source_repo/src/compiler/machine/pipeline.wl ]; then
+            if [ "$CANDIDATE" = true ]; then
+              echo "::error::The candidate source does not provide the machine backend."
+              exit 1
+            fi
             echo "::notice::This source release predates the machine backend."
             exit 0
           fi
@@ -1459,11 +1531,13 @@ jobs:
           export LD_LIBRARY_PATH="$PWD/release_pkg/tools/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           WLC="$PWD/release_pkg/bin/wlc"
           if [ -f "$WLC.exe" ]; then WLC="$WLC.exe"; fi
+          LINKER_ARGS=()
+          if [ "$CANDIDATE" = true ]; then LINKER_ARGS+=(--linker white); fi
           python .github/scripts/validate-machine.py --wlc "$WLC" --source source_repo \
-            --artifacts machine-validation --levels O0 O2 Oz
+            --artifacts machine-validation --levels O0 O2 Oz "${LINKER_ARGS[@]}"
 
       - name: Store machine validation logs
-        if: always() && (matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64')
+        if: always() && (env.CANDIDATE == 'true' || matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64')
         uses: actions/upload-artifact@v4
         with:
           name: machine-validation-${{ matrix.os_name }}
@@ -1515,6 +1589,14 @@ jobs:
             mv "whitelang-${{ matrix.os_name }}.tar.gz" "whitelang-${{ matrix.os_name }}-${VERSION}.tar.gz"
           fi
 
+      - name: Record the compiler delivered in the candidate packages
+        if: env.CANDIDATE == 'true'
+        shell: bash
+        run: |
+          WLC=release_pkg/bin/wlc
+          if [ -f "$WLC.exe" ]; then WLC="$WLC.exe"; fi
+          sha256sum "$WLC" > Output/compiler.sha256
+
       - name: Store release assets
         uses: actions/upload-artifact@v4
         with:
@@ -1523,7 +1605,7 @@ jobs:
           retention-days: 7
 
       - name: Store bootstrap snapshots
-        if: always()
+        if: always() && env.CANDIDATE != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: snapshots-${{ matrix.os_name }}
@@ -1532,6 +1614,58 @@ jobs:
             Output_Snapshots/*.tar.gz
           if-no-files-found: ignore
           retention-days: 7
+
+  validate-candidate-packages:
+    name: Check packaged candidate on ${{ matrix.os_name }}
+    needs: [prepare-release, build-and-package]
+    # A failed sibling build has no artifact, other platforms can still check theirs.
+    if: >-
+      !cancelled() && needs.prepare-release.result == 'success' &&
+      needs.prepare-release.outputs.candidate == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare-release.outputs.matrix) }}
+    env:
+      CANDIDATE_SHA: ${{ needs.prepare-release.outputs.target_commit }}
+      CANDIDATE_VERSION: ${{ needs.prepare-release.outputs.version }}
+      CANDIDATE_PLATFORM: ${{ matrix.os_name }}
+    steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up validation Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Checkout the candidate's FFI fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: whitelanguage/white
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: source_repo
+          persist-credentials: false
+      - name: Download the finished packages from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: assets-${{ matrix.os_name }}
+          path: candidate-packages
+      - name: Install or extract and run the packaged compiler
+        shell: bash
+        run: |
+          python .github/scripts/validate-packaged-candidate.py --packages candidate-packages \
+            --source source_repo --artifacts candidate-report --platform "$CANDIDATE_PLATFORM" \
+            --commit "$CANDIDATE_SHA" --version "$CANDIDATE_VERSION"
+      - name: Store package validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-package-check-${{ matrix.os_name }}
+          path: candidate-report/
+          if-no-files-found: ignore
+          retention-days: 14
 
   build-linux-armv7:
     name: Build for linux-armv7
@@ -1786,8 +1920,14 @@ jobs:
   publish-release:
     name: Stage and publish release assets
     needs: [prepare-release, build-and-package, build-linux-armv7]
-    if: always() && needs.prepare-release.outputs.publish == 'true'
+    if: >-
+      always() && needs.prepare-release.outputs.publish == 'true' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'repair'))
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
     outputs:
       complete: ${{ steps.verify.outputs.complete }}
     steps:

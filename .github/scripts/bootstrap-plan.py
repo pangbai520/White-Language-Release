@@ -1,6 +1,7 @@
 """Select a published ancestor seed and a forward-only source bootstrap path."""
 import argparse
 import fnmatch
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -62,11 +63,13 @@ def json_stream(text):
         yield from value if isinstance(value, list) else [value]
 
 
-def choose_seed(repo, target, releases, platforms):
+def choose_seed(repo, target, releases, platforms, seed_tag=""):
     target = commit(repo, target)
     candidates = []
     for release in releases:
         tag = release.get("tag_name", "")
+        if seed_tag and tag != seed_tag:
+            continue
         if not VERSION.fullmatch(tag) or release.get("draft") or release.get("prerelease"):
             continue
         # Do not trust the prerelease bit alone, old releases may have been
@@ -86,10 +89,37 @@ def choose_seed(repo, target, releases, platforms):
         distance = int(git(repo, "rev-list", "--count", f"{source}..{target}").stdout)
         candidates.append((distance, tag, source))
     if not candidates:
+        if seed_tag:
+            raise ValueError(f"Bootstrap seed {seed_tag!r} must be a published stable ancestor "
+                             "with all requested platform assets.")
         raise ValueError("No published stable ancestor has all requested platform assets. "
                          "Check the source tags and release assets, no unrelated seed will be used.")
     _, tag, source = min(candidates)
     return tag, source, target
+
+
+def asset_digests(releases, tag, platforms):
+    release = next(item for item in releases if item.get("tag_name") == tag)
+    digests = {}
+    for platform in platforms:
+        name = ASSETS[platform].replace("*", tag[1:])
+        for asset in release["assets"]:
+            if not isinstance(asset, dict) or asset.get("name") != name:
+                continue
+            digest = asset.get("digest")
+            if digest:
+                if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+                    raise ValueError(f"Unsupported published digest for {name}.")
+                digests[platform] = digest.lower()
+    return digests
+
+
+def verify_asset(archive, expected):
+    with archive.open("rb") as stream:
+        digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+    if expected and digest != expected:
+        raise ValueError(f"The bootstrap asset {archive.name} does not match its published digest.")
+    return digest
 
 
 def main():
@@ -99,6 +129,7 @@ def main():
     select.add_argument("--source", type=Path, required=True)
     select.add_argument("--target", required=True)
     select.add_argument("--releases", type=Path, required=True)
+    select.add_argument("--seed-tag", default="")
     select.add_argument("--platforms", required=True)
     select.add_argument("--github-output", type=Path, required=True)
     select.add_argument("--summary", type=Path)
@@ -106,7 +137,20 @@ def main():
     order.add_argument("--source", type=Path, required=True)
     order.add_argument("--base", required=True)
     order.add_argument("--target", required=True)
+    verify = sub.add_parser("verify-asset")
+    verify.add_argument("--archive", type=Path, required=True)
+    verify.add_argument("--platform", choices=ASSETS, required=True)
+    verify.add_argument("--digests", required=True)
+    verify.add_argument("--summary", type=Path, required=True)
     args = parser.parse_args()
+    if args.operation == "verify-asset":
+        expected = json.loads(args.digests).get(args.platform)
+        digest = verify_asset(args.archive, expected)
+        evidence = "matched GitHub digest" if expected else "no GitHub digest available"
+        print(f"Seed asset: {args.archive.name}, {digest} ({evidence})")
+        with args.summary.open("a", encoding="utf-8") as stream:
+            stream.write(f"- Seed asset: `{args.archive.name}`, `{digest}` ({evidence})\n")
+        return
     if args.operation == "order":
         # Git Bash retains CR in word splitting, emit the revision protocol as
         # bytes so Windows text-mode stdout cannot turn LF into CRLF.
@@ -116,11 +160,13 @@ def main():
     platforms = args.platforms.split(",")
     if not platforms or any(platform not in ASSETS for platform in platforms):
         raise ValueError("Unknown bootstrap platform list.")
-    tag, source, target = choose_seed(args.source, args.target,
-                                      json_stream(args.releases.read_text(encoding="utf-8")), platforms)
+    releases = list(json_stream(args.releases.read_text(encoding="utf-8")))
+    tag, source, target = choose_seed(args.source, args.target, releases, platforms, args.seed_tag)
+    digests = asset_digests(releases, tag, platforms) if args.seed_tag else {}
     commits = ordered_commits(args.source, source, target)
     with args.github_output.open("a", encoding="utf-8") as stream:
         stream.write(f"bootstrap_tag={tag}\nsource_base_commit={source}\ntarget_commit={target}\n")
+        stream.write(f"seed_asset_digests={json.dumps(digests, separators=(',', ':'))}\n")
     summary = ["### Bootstrap plan", "", f"- Seed release: `{tag}`", f"- Seed source: `{source}`",
                f"- Target source: `{target}`", f"- Compiler generations to visit: {len(commits)}", "",
                "```text", *commits, "```", ""]
@@ -133,6 +179,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
         print(f"::error::{error}", file=sys.stderr)
         sys.exit(1)
