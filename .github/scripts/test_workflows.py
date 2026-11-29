@@ -184,7 +184,7 @@ class History(unittest.TestCase):
             self.assertIn(b"Invalid bootstrap commit", result.stdout)
 
     def select_targets(self, event="workflow_dispatch", tag="v0.3.8-alpha1", operation="repair",
-                       source="", seed="", ref=None):
+                       source="", seed="", ref=None, platform="all"):
         bash = bash_program()
         if not bash:
             self.skipTest("Bash is unavailable")
@@ -196,8 +196,12 @@ class History(unittest.TestCase):
         output.unlink(missing_ok=True)
         env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref or "refs/tags/" + tag,
                    GITHUB_REF_NAME=tag, REQUESTED_OPERATION=operation, REQUESTED_TAG=tag,
-                   REQUESTED_PLATFORM="all", REQUESTED_SOURCE=source, REQUESTED_SEED=seed,
+                   REQUESTED_SOURCE=source, REQUESTED_SEED=seed,
                    GITHUB_OUTPUT=output.as_posix())
+        if platform is None:
+            env.pop("REQUESTED_PLATFORM", None)
+        else:
+            env["REQUESTED_PLATFORM"] = platform
         result = subprocess.run([bash, "-e", "-s"], input=textwrap.dedent(match.group(1)).encode(),
                                 env=env, cwd=self.repo, capture_output=True, timeout=15)
         values = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
@@ -225,7 +229,7 @@ class History(unittest.TestCase):
 
     def test_candidate_uses_sha_and_native_packaging_without_publish(self):
         source = self.change("src/wlc.wl", "untagged candidate")
-        result, outputs = self.select_targets(operation="candidate", source=source.upper(), seed="v0.3.6")
+        result, outputs = self.select_targets(operation="candidate", source=source.upper(), seed="v0.3.6", platform=None)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(outputs["source_ref"], source)
         self.assertEqual(outputs["seed_tag"], "v0.3.6")
@@ -236,6 +240,32 @@ class History(unittest.TestCase):
         runners = {row["os_name"]: row["runner"] for row in json.loads(outputs["matrix"])}
         self.assertEqual(set(runners), {"windows-x64", "linux-x64", "linux-arm64"})
         self.assertEqual(runners["linux-arm64"], "ubuntu-24.04-arm")
+
+    def test_candidate_can_build_only_the_requested_native_targets(self):
+        source = self.change("src/wlc.wl", "untagged candidate")
+        for platform, targets in (("linux-native", {"linux-x64", "linux-arm64"}),
+                                  ("windows-x64", {"windows-x64"}),
+                                  ("linux-x64", {"linux-x64"}), ("linux-arm64", {"linux-arm64"})):
+            with self.subTest(platform=platform):
+                result, outputs = self.select_targets(operation="candidate", source=source, seed="v0.3.6",
+                                                      platform=platform)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+                self.assertEqual(outputs["platform"], platform)
+                self.assertEqual(outputs["publish"], "false")
+                self.assertEqual({row["os_name"] for row in json.loads(outputs["matrix"])}, targets)
+                self.assertEqual(outputs["build_armv7"], "false")
+        result, outputs = self.select_targets(operation="candidate", source=source, seed="v0.3.6",
+                                              platform="linux-x86")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(outputs, {})
+        self.assertIn(b"Unsupported candidate platform", result.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is unavailable")
+    def test_linux_native_does_not_start_a_repair_build(self):
+        result, outputs = self.select_targets(platform="linux-native")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(outputs, {})
+        self.assertIn(b"Unsupported repair platform", result.stdout)
 
     def test_candidate_requires_a_full_sha_and_stable_seed(self):
         for source, seed, message in (("linker", "v0.3.6", b"full source_sha"),
@@ -348,6 +378,41 @@ class MacToolchain(unittest.TestCase):
         copied = self.root / "release_pkg/tools/llvm/lib"
         self.assertEqual((copied / "libc++.1.dylib").read_text(), "root runtime")
         self.assertEqual((copied / "c++/libc++.1.dylib").read_text(), "private runtime")
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires Linux symlink and cp behavior")
+class LinuxToolchain(unittest.TestCase):
+    def test_linux_staging_drops_only_the_package_relative_lldb_python_link(self):
+        workflow = (SCRIPTS.parent / "workflows/release.yml").read_text(encoding="utf-8")
+        match = re.search(r'(find llvm_full -type f -o -type l \| while IFS= read -r library; do\n.*?\n          done)',
+                          workflow, re.DOTALL)
+        self.assertIsNotNone(match)
+        for target, arch in (("linux-x64", "x86_64"), ("linux-arm64", "aarch64"), ("macos-arm64", "aarch64")):
+            with self.subTest(target=target), tempfile.TemporaryDirectory(prefix="white-llvm-") as temporary:
+                root = Path(temporary)
+                libraries = root / "llvm_full/lib"
+                lldb = libraries / "python3.14/site-packages/lldb"
+                lldb.mkdir(parents=True)
+                (libraries / "liblldb.so.22").write_bytes(b"unrelated lldb runtime")
+                (libraries / "libLLVM.so.22").write_bytes(b"compiler runtime")
+                (libraries / "libLLVM.so").symlink_to("libLLVM.so.22")
+                name = f"_lldb.cpython-314-{arch}-linux-gnu.so"
+                binding = lldb / name
+                binding.symlink_to("../../../liblldb.so.22")
+                self.assertTrue(binding.resolve().is_relative_to(root / "llvm_full"))
+                staged = root / "release_pkg/tools/llvm/lib"
+                staged.mkdir(parents=True)
+                script = textwrap.dedent(match.group(1)).replace('${{ matrix.os_name }}', target)
+                result = subprocess.run(["bash", "-e", "-s"], input=script.encode(), cwd=root,
+                                        capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+                self.assertEqual((staged / "libLLVM.so").read_bytes(), b"compiler runtime")
+                self.assertEqual((staged / "liblldb.so.22").read_bytes(), b"unrelated lldb runtime")
+                self.assertFalse((staged / name).is_symlink())
+                preserved = staged / "python3.14/site-packages/lldb" / name
+                self.assertEqual(preserved.is_symlink(), target.startswith("macos-"))
+                if preserved.is_symlink():
+                    self.assertEqual(preserved.readlink(), binding.readlink())
 
 
 class MacLldBuild(unittest.TestCase):

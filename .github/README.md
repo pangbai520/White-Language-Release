@@ -2,13 +2,18 @@
 
 Use the **White Language Global Release Pipeline** with the `candidate`
 operation. Give it a full commit SHA from `whitelanguage/white` and a published
-stable `bootstrap_tag` with Windows x64, Linux x64 and Linux arm64 assets. The
-seed's source tag must be a strict ancestor of the candidate.
+stable `bootstrap_tag` with assets for the selected targets. The seed's source
+tag must be a strict ancestor of the candidate.
 
 ```sh
 gh workflow run release.yml --ref <release-workflow-ref> \
   -f operation=candidate -f source_sha=<white-commit-sha> -f bootstrap_tag=<seed-tag>
 ```
+
+The default `platform=all` runs Windows x64, Linux x64 and Linux arm64.
+To run both Linux targets without repeating Windows, use `-f platform=linux-native`.
+For a single target, use `windows-x64`, `linux-x64` or `linux-arm64`.
+`linux-native` is a candidate-only choice.
 
 A fresh run records the downloaded seed's SHA-256 and compares it with the
 published digest when available. It rebuilds the source history from that

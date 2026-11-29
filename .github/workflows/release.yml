@@ -33,7 +33,7 @@ on:
         type: string
         required: false
       platform:
-        description: Platform to rebuild (all rebuilds every target)
+        description: Targets to build (linux-native selects both Linux candidate targets)
         type: choice
         options:
           - all
@@ -42,6 +42,7 @@ on:
           - windows-x64
           - windows-x32
           - linux-x64
+          - linux-native
           - linux-x86
           - linux-arm64
           - linux-armv7
@@ -134,8 +135,17 @@ jobs:
             seed_tag="$REQUESTED_SEED"
             # The package builders need a version string, the source checkout uses the SHA.
             release_tag="v0.0.0-candidate.${source_ref:0:12}"
-            platform=all
-            matrix=$(printf '%s\n' "$all_targets" | python -c 'import json, sys; print(json.dumps([row for row in json.load(sys.stdin) if row["os_name"] in ("windows-x64", "linux-x64", "linux-arm64")], separators=(",", ":")))')
+            platform="${REQUESTED_PLATFORM:-all}"
+            case "$platform" in
+              all) candidate_targets=(windows-x64 linux-x64 linux-arm64) ;;
+              linux-native) candidate_targets=(linux-x64 linux-arm64) ;;
+              windows-x64|linux-x64|linux-arm64) candidate_targets=("$platform") ;;
+              *)
+                echo "::error::Unsupported candidate platform '$platform'."
+                exit 1
+                ;;
+            esac
+            matrix=$(printf '%s\n' "$all_targets" | python -c 'import json, sys; print(json.dumps([row for row in json.load(sys.stdin) if row["os_name"] in sys.argv[1:]], separators=(",", ":")))' "${candidate_targets[@]}")
             build_armv7=false
             publish=false
             full_release=false
@@ -448,6 +458,11 @@ jobs:
                   mkdir -p "$(dirname "$destination")"
                   cp -a "$library" "$destination"
                 else
+                  # The LLDB Python link only works inside its original package directory.
+                  # Flattening it can make it point outside the staged toolchain.
+                  case "${library##*/}" in
+                    _lldb.cpython-*.so) continue ;;
+                  esac
                   cp -a "$library" release_pkg/tools/llvm/lib/
                 fi
                 ;;
