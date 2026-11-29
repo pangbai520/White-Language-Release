@@ -21,7 +21,7 @@ on:
         type: string
         required: false
       source_run_id:
-        description: Failed run to recover artifacts from (single-platform repairs only, optional)
+        description: Prior run ID (single-platform repair assets or candidate checkpoints, optional)
         type: string
         required: false
       source_sha:
@@ -79,6 +79,7 @@ jobs:
           REQUESTED_PLATFORM: ${{ inputs.platform }}
           REQUESTED_SOURCE: ${{ inputs.source_sha }}
           REQUESTED_SEED: ${{ inputs.bootstrap_tag }}
+          REQUESTED_RUN_ID: ${{ inputs.source_run_id }}
         run: |
           all_targets='[{"os_name":"windows-x64","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x64-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-x86_64.zip","archive_name":"llvm.zip","target_arch":"x86_64","package_arch":"x64","windows_target_dir":"x86_64-w64-mingw32"},{"os_name":"windows-x32","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x32-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-i686.zip","archive_name":"llvm.zip","target_arch":"i686","package_arch":"x32","windows_target_dir":"i686-w64-mingw32"},{"os_name":"macos-arm64","runner":"macos-14","artifact":"whitelang-macos-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"macOS-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"},{"os_name":"macos-x64","runner":"macos-15-intel","artifact":"whitelang-macos-x64.tar.gz","archive_name":"llvm.tar.xz","target_arch":"x86_64","reuse_toolchain":true},{"os_name":"linux-x64","runner":"ubuntu-latest","artifact":"whitelang-linux-x64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-X64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"x86_64"},{"os_name":"linux-x86","runner":"ubuntu-latest","artifact":"whitelang-linux-x86.tar.gz","archive_name":"llvm.tar.xz","target_arch":"i686","reuse_toolchain":true},{"os_name":"linux-arm64","runner":"ubuntu-24.04-arm","artifact":"whitelang-linux-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"}]'
 
@@ -123,6 +124,10 @@ jobs:
             fi
             if [[ ! "$REQUESTED_SEED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?$ ]]; then
               echo "::error::A stable bootstrap_tag is required for a candidate build."
+              exit 1
+            fi
+            if [ -n "$REQUESTED_RUN_ID" ] && [[ ! "$REQUESTED_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+              echo "::error::source_run_id must be a numeric workflow run ID."
               exit 1
             fi
             source_ref="${REQUESTED_SOURCE,,}"
@@ -189,6 +194,7 @@ jobs:
         run: |
           python .github/scripts/test_workflows.py -v
           python .github/scripts/test_bootstrap_resume.py -v
+          python .github/scripts/test_candidate_resume.py -v
 
       - name: Select a compatible published bootstrap
         if: steps.config.outputs.matrix != '[]'
@@ -288,6 +294,7 @@ jobs:
       BOOTSTRAP_TAG: ${{ needs.prepare-release.outputs.bootstrap_tag }}
       SEED_ASSET_DIGESTS: ${{ needs.prepare-release.outputs.seed_asset_digests }}
       SOURCE_BASE_COMMIT: ${{ needs.prepare-release.outputs.source_base_commit }}
+      PUBLISHED_SEED_COMMIT: ${{ needs.prepare-release.outputs.source_base_commit }}
       TARGET_COMMIT: ${{ needs.prepare-release.outputs.target_commit }}
       CANDIDATE: ${{ needs.prepare-release.outputs.candidate }}
 
@@ -574,6 +581,16 @@ jobs:
         shell: bash
         run: python .github/scripts/bootstrap-workspace.py attach --root "$GITHUB_WORKSPACE" --env boot_env
 
+      - name: Prepare candidate bootstrap checkpoint
+        if: env.CANDIDATE == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          python .github/scripts/candidate-resume.py --root "$GITHUB_WORKSPACE" prepare \
+            --platform "${{ matrix.os_name }}" --source-run-id "$REQUESTED_RUN_ID"
+
       - name: "[Windows] Bootstrap Compiler & Build Runtime"
         if: startsWith(matrix.os_name, 'windows') && steps.restore-compiler.outputs.cache-hit != 'true'
         shell: bash
@@ -786,6 +803,10 @@ jobs:
             ACTIVE_WLC=$(cygpath -m "$PWD/../build_${SHORT_SHA}/bin/wlc.exe")
             ACTIVE_ENV=$(cygpath -m "$PWD/../build_${SHORT_SHA}")
 
+            if [ "$CANDIDATE" = true ] && [ ! -f .bootstrap-stage1-only ]; then
+              python "$GITHUB_WORKSPACE/.github/scripts/candidate-resume.py" --root "$GITHUB_WORKSPACE" \
+                record --package "$ACTIVE_ENV" --commit "$COMMIT"
+            fi
             if [ "$COMMIT" == "$FINAL_COMMIT" ]; then
               cp "$ACTIVE_WLC" ../release_pkg/bin/
               if [ "$HAS_NATIVE_RT" = true ]; then
@@ -1080,6 +1101,10 @@ jobs:
             ACTIVE_WLC="$PWD/../build_${SHORT_SHA}/bin/wlc"
             ACTIVE_ENV="$PWD/../build_${SHORT_SHA}"
 
+            if [ "$CANDIDATE" = true ] && [ ! -f .bootstrap-stage1-only ]; then
+              python "$GITHUB_WORKSPACE/.github/scripts/candidate-resume.py" --root "$GITHUB_WORKSPACE" \
+                record --package "$ACTIVE_ENV" --commit "$COMMIT"
+            fi
             if [ "$COMMIT" == "$FINAL_COMMIT" ]; then
               cp "$ACTIVE_WLC" ../release_pkg/bin/
               if [ "$HAS_NATIVE_RT" = true ]; then
@@ -1171,6 +1196,21 @@ jobs:
             echo "No native C runtime in this release; determinism check skipped."
             rm -rf ../release_pkg/runtime
           fi
+
+      - name: Archive the latest candidate bootstrap generation
+        if: always() && env.CANDIDATE == 'true'
+        shell: bash
+        run: python .github/scripts/candidate-resume.py --root "$GITHUB_WORKSPACE" archive
+
+      - name: Store candidate bootstrap checkpoint
+        if: always() && env.CANDIDATE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-bootstrap-${{ matrix.os_name }}
+          path: candidate-checkpoint/snapshot.tar.gz
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
 
       - name: Keep the completed bootstrap before testing
         if: env.CANDIDATE != 'true' && steps.restore-compiler.outputs.cache-hit != 'true'

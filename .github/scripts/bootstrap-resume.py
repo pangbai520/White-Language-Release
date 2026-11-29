@@ -129,6 +129,18 @@ def check_binary(package, platform):
         binary.chmod(0o755)
 
 
+def check_std_tree(package, source, commit, label='Snapshot'):
+    names = plan.git(source, 'ls-tree', '-r', '--name-only', commit, '--', 'std').stdout.splitlines()
+    actual = {path.relative_to(package).as_posix() for path in (package / 'std').rglob('*') if path.is_file()}
+    if set(names) != actual:
+        raise ValueError(label + ' standard library does not match the source tree')
+    for name in names:
+        original = subprocess.run(['git', 'show', commit + ':' + name], cwd=source, capture_output=True, check=True).stdout
+        bundled = (package / name).read_bytes()
+        if bundled.replace(b'\r\n', b'\n') != original.replace(b'\r\n', b'\n'):
+            raise ValueError(label + ' library differs from its source: ' + name)
+
+
 def check_snapshot(package, source, expected):
     manifest = package / 'build.json'
     if manifest.exists():
@@ -140,15 +152,7 @@ def check_snapshot(package, source, expected):
     else:
         # Older snapshots have no manifest. Resolve their short SHA uniquely and
         # compare the bundled library with that Git tree before running anything.
-        names = plan.git(source, 'ls-tree', '-r', '--name-only', expected['commit'], '--', 'std').stdout.splitlines()
-        actual = {path.relative_to(package).as_posix() for path in (package / 'std').rglob('*') if path.is_file()}
-        if set(names) != actual:
-            raise ValueError('Legacy snapshot standard library does not match the source tree')
-        for name in names:
-            original = subprocess.run(['git', 'show', expected['commit'] + ':' + name], cwd=source, capture_output=True, check=True).stdout
-            bundled = (package / name).read_bytes()
-            if bundled.replace(b'\r\n', b'\n') != original.replace(b'\r\n', b'\n'):
-                raise ValueError('Legacy snapshot library differs from its source: ' + name)
+        check_std_tree(package, source, expected['commit'], 'Legacy snapshot')
     check_binary(package, expected['platform'])
 
 
