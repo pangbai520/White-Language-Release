@@ -501,7 +501,7 @@ class Diagnostics(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         root = Path(self.directory.name)
         self.validation = machine.Validation(SimpleNamespace(source=root, wlc=root / "wlc",
-            artifacts=root / "logs", std_root=root, clang=root / "clang", levels=["-O0"]))
+            artifacts=root / "logs", std_root=root, clang=root / "clang", levels=["-O0"], linker=None))
         self.source = root / "test.wl"
         self.source.write_text('// Expected Error: "RuntimeError: bounds"\n', encoding="utf-8")
         (self.validation.out / ("machine-diagnostic" + self.validation.suffix)).touch()
@@ -537,6 +537,89 @@ class Diagnostics(unittest.TestCase):
         with patch.object(self.validation, "command", return_value=(0, "Build success")):
             with self.assertRaisesRegex(AssertionError, "without an executable"):
                 self.validation.diagnostic(self.source, "-O0")
+
+
+class MachineSmoke(unittest.TestCase):
+    def smoke(self, arch, elf_machine, linker):
+        with tempfile.TemporaryDirectory(prefix="white-ci-machine-") as temporary:
+            root = Path(temporary)
+            validation = machine.Validation(SimpleNamespace(source=root, wlc=root / "wlc",
+                artifacts=root / "logs", std_root=root, clang=root / "clang", levels=["-O0"], linker=linker))
+            calls = []
+
+            def command(args, *unused):
+                calls.append(args)
+                if "-c" in args:
+                    header = bytearray(64)
+                    header[:6] = b"\x7fELF\x02\x01"
+                    header[18:20] = elf_machine.to_bytes(2, "little")
+                    args[-1].write_bytes(header)
+                    return 0, "Lowered source through the machine backend"
+                if "--emit-wir" in args:
+                    args[-1].write_text("func @main()", encoding="utf-8")
+                    return 0, ""
+                if "-S" in args:
+                    return 1, "does not support -S"
+                return 0, "PASS:"
+
+            with patch.object(machine.os, "name", "posix"), patch.object(machine.platform, "machine", return_value=arch):
+                with patch.object(validation, "command", side_effect=command):
+                    validation.smoke("-O0")
+            return [args for args in calls if args[0] == validation.compiler and "--linker=white" in args]
+
+    def test_arm64_checks_elf_machine_and_links_only_program(self):
+        calls = self.smoke("aarch64", 183, "white")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("-c", calls[0])
+        self.assertNotIn("--emit-wir", calls[0])
+        self.assertNotIn("-S", calls[0])
+        with self.assertRaises(AssertionError):
+            self.smoke("aarch64", 62, "white")
+
+    def test_x64_keeps_default_linker_and_elf_machine(self):
+        self.assertEqual(self.smoke("x86_64", 62, None), [])
+        with self.assertRaises(AssertionError):
+            self.smoke("x86_64", 183, None)
+
+    def test_release_step_uses_white_on_arm64_without_skipping_tag_pushes(self):
+        bash = bash_program()
+        if not bash:
+            self.skipTest("Bash is required to run the workflow step")
+        workflow = (SCRIPTS.parent / "workflows/release.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Validate experimental machine backend\n", 1)[1]
+        step, logs = step.split("- name: Store machine validation logs\n", 1)
+        self.assertIn("matrix.os_name == 'linux-arm64'", step.split("run: |", 1)[0])
+        self.assertIn("matrix.os_name == 'linux-arm64'", logs.split("uses:", 1)[0])
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        script = 'python() { printf "%s\\n" "$@"; }\n' + script
+
+        with tempfile.TemporaryDirectory(prefix="white-ci-machine-step-") as temporary:
+            root = Path(temporary)
+            legacy = root / "source_repo/src/compiler/machine/pipeline.wl"
+            legacy.parent.mkdir(parents=True)
+            legacy.touch()
+            supported = root / "source_repo/src/linker/elf/aarch64_startup.wl"
+            supported.parent.mkdir(parents=True)
+            for target, event, has_arm64, linker in (
+                ("linux-arm64", "workflow_dispatch", False, None),
+                ("linux-arm64", "workflow_dispatch", True, "white"),
+                ("linux-arm64", "push", False, "white"),
+                ("linux-x64", "push", False, ""),
+                ("windows-x64", "push", False, ""),
+            ):
+                with self.subTest(target=target, event=event, has_arm64=has_arm64):
+                    if has_arm64:
+                        supported.touch()
+                    else:
+                        supported.unlink(missing_ok=True)
+                    result = subprocess.run([bash, "-s"], input=script, cwd=root, text=True,
+                        env=dict(os.environ, MACHINE_PLATFORM=target, GITHUB_EVENT_NAME=event),
+                        capture_output=True, check=True)
+                    if linker is None:
+                        self.assertIn("predates the AArch64 White linker", result.stdout)
+                    else:
+                        self.assertIn("--levels\nO0\nO2\nOz\n", result.stdout)
+                        self.assertEqual("--linker\nwhite\n" in result.stdout, linker == "white")
 
 
 class CompilerCheckpoint(unittest.TestCase):

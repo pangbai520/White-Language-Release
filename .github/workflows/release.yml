@@ -1446,12 +1446,22 @@ jobs:
           echo "All FFI tests passed."
 
       - name: Validate experimental machine backend
-        if: matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64'
+        if: matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64' || matrix.os_name == 'linux-arm64'
         timeout-minutes: 75
         shell: bash
+        env:
+          MACHINE_PLATFORM: ${{ matrix.os_name }}
         run: |
           set -euo pipefail
-          if [ ! -f source_repo/src/compiler/machine/pipeline.wl ]; then
+          LINKER_ARGS=()
+          if [ "$MACHINE_PLATFORM" = linux-arm64 ]; then
+            # A repair may target a release from before native AArch64 linking.
+            if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ ! -f source_repo/src/linker/elf/aarch64_startup.wl ]; then
+              echo "::notice::This source release predates the AArch64 White linker."
+              exit 0
+            fi
+            LINKER_ARGS+=(--linker white)
+          elif [ ! -f source_repo/src/compiler/machine/pipeline.wl ]; then
             echo "::notice::This source release predates the machine backend."
             exit 0
           fi
@@ -1460,10 +1470,10 @@ jobs:
           WLC="$PWD/release_pkg/bin/wlc"
           if [ -f "$WLC.exe" ]; then WLC="$WLC.exe"; fi
           python .github/scripts/validate-machine.py --wlc "$WLC" --source source_repo \
-            --artifacts machine-validation --levels O0 O2 Oz
+            --artifacts machine-validation --levels O0 O2 Oz "${LINKER_ARGS[@]}"
 
       - name: Store machine validation logs
-        if: always() && (matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64')
+        if: always() && (matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64' || matrix.os_name == 'linux-arm64')
         uses: actions/upload-artifact@v4
         with:
           name: machine-validation-${{ matrix.os_name }}

@@ -27,6 +27,7 @@ class Validation:
         self.failed = 0
         self.failures = []
         self.levels = args.levels
+        self.linker_flags = ["--linker=" + args.linker] if args.linker else []
         self.boot_status = "not run"
 
     def command(self, args, timeout=180, cwd=None, env=None):
@@ -65,6 +66,7 @@ class Validation:
         (self.out / "bootstrap-build-status").write_text(self.boot_status + "\n", encoding="utf-8")
         (self.out / "machine-result.json").write_text(json.dumps(dict(
             passed=self.passed, failed=self.failed, failures=self.failures, levels=self.levels,
+            linker_flags=self.linker_flags,
             machine_self_build=self.boot_status), indent=2), encoding="utf-8")
 
     def smoke(self, level):
@@ -81,8 +83,9 @@ class Validation:
         if os.name == "nt":
             assert len(data) >= 20 and struct.unpack_from("<H", data)[0] == 0x8664
         else:
-            assert len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", data, 18)[0] == 62
-        self.required([self.compiler, source, "--backend=machine", level, "-o", program])
+            machine = 183 if platform.machine().lower() in ("arm64", "aarch64") else 62
+            assert len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", data, 18)[0] == machine
+        self.required([self.compiler, source, "--backend=machine", *self.linker_flags, level, "-o", program])
         assert "PASS:" in self.required([program], 30)
         self.required([self.compiler, source, "--backend=machine", level, "--emit-wir", "-o", ir])
         assert "func @" in ir.read_text(encoding="utf-8")
@@ -96,7 +99,7 @@ class Validation:
         generations = [self.out / ("machine-gen1" + self.suffix), self.out / ("machine-gen2" + self.suffix)]
         previous = self.compiler
         for compiler in generations:
-            self.required([previous, "src/wlc.wl", "--backend=machine", "-O2", "-o", compiler], 300)
+            self.required([previous, "src/wlc.wl", "--backend=machine", *self.linker_flags, "-O2", "-o", compiler], 300)
             self.required([compiler, "--version"], 30)
             previous = compiler
         hashes = []
@@ -111,7 +114,7 @@ class Validation:
     def positive(self, source, level):
         program = self.out / ("machine-test" + self.suffix)
         program.unlink(missing_ok=True)
-        self.required([self.compiler, source, "--backend=machine", level, "-o", program])
+        self.required([self.compiler, source, "--backend=machine", *self.linker_flags, level, "-o", program])
         assert "PASS:" in self.required([program], 60), "Program returned zero without PASS marker."
 
     def diagnostic(self, source, level):
@@ -121,7 +124,7 @@ class Validation:
         assert expected, f"Missing Expected Error: {source}"
         program = self.out / ("machine-diagnostic" + self.suffix)
         program.unlink(missing_ok=True)
-        status, output = self.command([self.compiler, source, "--backend=machine", level, "-o", program])
+        status, output = self.command([self.compiler, source, "--backend=machine", *self.linker_flags, level, "-o", program])
         assert status not in (124, 137), output
         if status == 0:
             assert program.is_file(), "Compiler returned success without an executable."
@@ -139,7 +142,7 @@ class Validation:
             ffi_env["LD_LIBRARY_PATH"] = str(directory) + os.pathsep + ffi_env.get("LD_LIBRARY_PATH", "")
         for name in ("test_lib_export.wl", "test_dll_host.c", "test_dll_host.wl", "test_dll_host.py"):
             shutil.copyfile(self.source / "tests/integration/ffi" / name, directory / name)
-        self.required([self.compiler, "test_lib_export.wl", "--backend=machine", level, "--shared"], cwd=directory)
+        self.required([self.compiler, "test_lib_export.wl", "--backend=machine", *self.linker_flags, level, "--shared"], cwd=directory)
         c_host = directory / ("c-host" + self.suffix)
         wl_host = directory / ("wl-host" + self.suffix)
         if os.name == "nt":
@@ -156,12 +159,14 @@ class Validation:
         self.required(c_args, cwd=directory)
         assert "PASS:" in self.required([c_host], 30, directory, env=ffi_env)
         assert "PASS:" in self.required([sys.executable, "test_dll_host.py"], 30, directory, env=ffi_env)
-        self.required([self.compiler, "test_dll_host.wl", library, "--backend=machine", level, "-o", wl_host], cwd=directory)
+        self.required([self.compiler, "test_dll_host.wl", library, "--backend=machine", *self.linker_flags, level, "-o", wl_host], cwd=directory)
         assert "PASS:" in self.required([wl_host], 30, directory, env=ffi_env)
 
     def run(self):
         self.summary()
-        assert sys.platform in ("win32", "linux") and platform.machine().lower() in ("amd64", "x86_64"), "Only native x64 Windows/Linux is supported."
+        arch = platform.machine().lower()
+        assert ((sys.platform in ("win32", "linux") and arch in ("amd64", "x86_64")) or
+                (sys.platform == "linux" and arch in ("arm64", "aarch64"))), "Unsupported machine validation host."
         assert self.compiler.is_file() and self.clang.is_file()
         version = self.required([self.compiler, "--version", "--verbose"], 30)
         print(version, flush=True)
@@ -189,6 +194,7 @@ def main():
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--std-root", type=Path)
     parser.add_argument("--clang", type=Path)
+    parser.add_argument("--linker", choices=["white"], help="Use the White linker for linked test programs.")
     parser.add_argument("--levels", nargs="+", choices=["O0", "O1", "O2", "O3", "Os", "Oz"], default=["O0", "O2", "Oz"])
     args = parser.parse_args()
     args.levels = ["-" + level for level in args.levels]
