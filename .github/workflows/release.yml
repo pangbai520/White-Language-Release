@@ -67,7 +67,7 @@ jobs:
           REQUESTED_TAG: ${{ inputs.release_tag }}
           REQUESTED_PLATFORM: ${{ inputs.platform }}
         run: |
-          all_targets='[{"os_name":"windows-x64","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x64-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-x86_64.zip","archive_name":"llvm.zip","target_arch":"x86_64","package_arch":"x64","windows_target_dir":"x86_64-w64-mingw32"},{"os_name":"windows-x32","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x32-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-i686.zip","archive_name":"llvm.zip","target_arch":"i686","package_arch":"x32","windows_target_dir":"i686-w64-mingw32"},{"os_name":"macos-arm64","runner":"macos-15","artifact":"whitelang-macos-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"macOS-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"},{"os_name":"macos-x64","runner":"macos-15-intel","artifact":"whitelang-macos-x64.tar.gz","archive_name":"llvm.tar.xz","target_arch":"x86_64","reuse_toolchain":true},{"os_name":"linux-x64","runner":"ubuntu-latest","artifact":"whitelang-linux-x64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-X64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"x86_64"},{"os_name":"linux-x86","runner":"ubuntu-latest","artifact":"whitelang-linux-x86.tar.gz","archive_name":"llvm.tar.xz","target_arch":"i686","reuse_toolchain":true},{"os_name":"linux-arm64","runner":"ubuntu-24.04-arm","artifact":"whitelang-linux-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"}]'
+          all_targets='[{"os_name":"windows-x64","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x64-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-x86_64.zip","archive_name":"llvm.zip","target_arch":"x86_64","package_arch":"x64","windows_target_dir":"x86_64-w64-mingw32"},{"os_name":"windows-x32","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x32-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-i686.zip","archive_name":"llvm.zip","target_arch":"i686","package_arch":"x32","windows_target_dir":"i686-w64-mingw32"},{"os_name":"macos-arm64","runner":"macos-15","artifact":"whitelang-macos-arm64.tar.gz","llvm_repo":"llvm/llvm-project","llvm_tag":"llvmorg-22.1.8","asset_keyword":"macOS-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"},{"os_name":"macos-x64","runner":"macos-15-intel","artifact":"whitelang-macos-x64.tar.gz","archive_name":"llvm.tar.xz","target_arch":"x86_64","reuse_toolchain":true},{"os_name":"linux-x64","runner":"ubuntu-latest","artifact":"whitelang-linux-x64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-X64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"x86_64"},{"os_name":"linux-x86","runner":"ubuntu-latest","artifact":"whitelang-linux-x86.tar.gz","archive_name":"llvm.tar.xz","target_arch":"i686","reuse_toolchain":true},{"os_name":"linux-arm64","runner":"ubuntu-24.04-arm","artifact":"whitelang-linux-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"}]'
 
           if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
             release_tag="$GITHUB_REF_NAME"
@@ -193,6 +193,8 @@ jobs:
           - os_name: macos-arm64
             runner: macos-15
             llvm_repo: llvm/llvm-project
+            # New upstream releases do not always include a Darwin archive.
+            llvm_tag: llvmorg-22.1.8
             asset_keyword: macOS-ARM64.tar.xz
             archive_name: llvm.tar.xz
 
@@ -214,8 +216,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LLVM_TAG: ${{ matrix.llvm_tag }}
         run: |
-          URL=$(gh release view --repo ${{ matrix.llvm_repo }} --json assets -q '[.assets[] | select(.name | contains("${{ matrix.asset_keyword }}")) | .url] | .[0]')
+          REF=()
+          if [ -n "$LLVM_TAG" ]; then
+            REF=("$LLVM_TAG")
+          fi
+          URL=$(gh release view "${REF[@]}" --repo ${{ matrix.llvm_repo }} --json assets -q '[.assets[] | select(.name | endswith("${{ matrix.asset_keyword }}")) | .url] | .[0]')
           if [ -z "$URL" ] || [ "$URL" = "null" ]; then
             echo "::error::No LLVM asset matched '${{ matrix.asset_keyword }}'."
             exit 1
@@ -326,8 +333,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LLVM_TAG: ${{ matrix.llvm_tag }}
         run: |
-          URL=$(gh release view --repo ${{ matrix.llvm_repo }} --json assets -q '[.assets[] | select(.name | contains("${{ matrix.asset_keyword }}")) | .url] | .[0]')
+          REF=()
+          if [ -n "$LLVM_TAG" ]; then
+            REF=("$LLVM_TAG")
+          fi
+          URL=$(gh release view "${REF[@]}" --repo ${{ matrix.llvm_repo }} --json assets -q '[.assets[] | select(.name | endswith("${{ matrix.asset_keyword }}")) | .url] | .[0]')
           if [ -z "$URL" ] || [ "$URL" = "null" ]; then
             echo "::error::No LLVM asset matched '${{ matrix.asset_keyword }}'."
             exit 1

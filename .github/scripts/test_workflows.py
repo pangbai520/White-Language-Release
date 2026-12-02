@@ -213,6 +213,41 @@ class Deadlines(unittest.TestCase):
         self.assertIn(b"Timed out", result.stderr)
 
 
+class LLVMAssets(unittest.TestCase):
+    def test_cache_and_build_use_the_pinned_macos_archive(self):
+        workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
+        targets = json.loads(re.search(r"all_targets='([^']+)'", workflow).group(1))
+        macos = next(target for target in targets if target['os_name'] == 'macos-arm64')
+        self.assertEqual(macos['llvm_tag'], 'llvmorg-22.1.8')
+        self.assertRegex(workflow, r'os_name: macos-arm64\n.*?\n.*?\n\s*#.*\n\s*llvm_tag: ' + re.escape(macos['llvm_tag']))
+        scripts = re.findall(r'      - name: Find LLVM release asset\n.*?        run: \|\n(.*?)(?=\n      - name:)', workflow, re.S)
+        self.assertEqual(len(scripts), 2)
+        bash = bash_program()
+        if not bash:
+            self.skipTest('Bash is unavailable')
+        mock = '''gh() {
+          if [ -n "$LLVM_TAG" ]; then
+            [ "$3" = "$LLVM_TAG" ] || return 2
+          else
+            [ "$3" = --repo ] || return 2
+          fi
+          printf '%s\\n' 'https://example.invalid/LLVM.tar.xz'
+        }
+        '''
+        with tempfile.TemporaryDirectory(prefix='white-ci-llvm-asset-') as directory:
+            for index, script in enumerate(scripts):
+                self.assertIn('endswith("${{ matrix.asset_keyword }}")', script)
+                script = textwrap.dedent(script).replace('${{ matrix.llvm_repo }}', macos['llvm_repo']).replace('${{ matrix.asset_keyword }}', macos['asset_keyword'])
+                for tag in (macos['llvm_tag'], ''):
+                    with self.subTest(step=index, tag=tag):
+                        output = Path(directory) / f'output-{index}-{tag}'
+                        result = subprocess.run([bash, '-e', '-s'], input=mock + script,
+                                                env=dict(os.environ, LLVM_TAG=tag, GITHUB_OUTPUT=output.as_posix()),
+                                                text=True, capture_output=True, timeout=15)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(output.read_text().strip(), 'url=https://example.invalid/LLVM.tar.xz')
+
+
 class MacToolchain(unittest.TestCase):
     def setUp(self):
         self.bash = bash_program()
