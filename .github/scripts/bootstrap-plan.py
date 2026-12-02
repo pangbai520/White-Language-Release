@@ -1,4 +1,4 @@
-"""Select a published ancestor seed and a forward-only source bootstrap path."""
+"""Select a published seed and a checked source bootstrap path."""
 import argparse
 import fnmatch
 import json
@@ -46,6 +46,9 @@ def load_route(repo, target, path):
         raise ValueError("Invalid bootstrap route.")
     seed = route.get("seed", "")
     steps = route.get("steps", [])
+    mode = route.get("mode")
+    if mode not in (None, "direct", "bridge"):
+        raise ValueError("Unknown bootstrap route mode.")
     if route.get("mode") == "direct":
         release = route.get("release", "")
         if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{40}", seed) or steps or not isinstance(release, str) or not VERSION.fullmatch(release):
@@ -60,6 +63,26 @@ def load_route(repo, target, path):
     seed = commit(repo, seed)
     previous = seed
     path_commits = []
+    if mode == "bridge":
+        release = route.get("release", "")
+        entry = route.get("entry", "")
+        if not isinstance(release, str) or not VERSION.fullmatch(release) or commit(repo, release) != seed:
+            raise ValueError("The pinned bridge release does not match the seed source.")
+        if not isinstance(entry, str) or not re.fullmatch(r"[0-9a-f]{40}", entry):
+            raise ValueError("A bootstrap bridge requires a full entry commit.")
+        entry = commit(repo, entry)
+        parents = git(repo, "show", "-s", "--format=%P", target).stdout.split()
+        entry_parents = git(repo, "show", "-s", "--format=%P", entry).stdout.split()
+        endpoint = commit(repo, steps[-1])
+        fork = git(repo, "merge-base", seed, endpoint).stdout.strip()
+        # The published compiler crosses only the declared fork edge. All later
+        # generations use the normal forward-only checks, including on repair.
+        if seed not in parents or len(entry_parents) != 1 or entry_parents[0] != fork or ancestor(repo, entry, seed):
+            raise ValueError("Bridge entry must be the first commit after the seed branch's fork, with the seed a final merge parent.")
+        if not ancestor(repo, entry, endpoint):
+            raise ValueError("Bridge entry must lead forward to the route endpoint.")
+        path_commits.append(entry)
+        previous = entry
     for step in steps:
         step = commit(repo, step)
         if step == previous or not ancestor(repo, previous, step):
@@ -72,7 +95,10 @@ def load_route(repo, target, path):
         raise ValueError("Bootstrap route must end at a direct parent of the final merge.")
     if git(repo, "rev-parse", previous + "^{tree}").stdout != git(repo, "rev-parse", target + "^{tree}").stdout:
         raise ValueError("Bootstrap route parent and final merge must have identical trees.")
-    return dict(seed=seed, steps=steps, target=target, commits=path_commits + [target])
+    result = dict(seed=seed, steps=steps, target=target, commits=path_commits + [target])
+    if mode == "bridge":
+        result.update(release=release, entry=entry)
+    return result
 
 
 def ordered_commits(repo, base, target, route=None):

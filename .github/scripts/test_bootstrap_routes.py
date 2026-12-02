@@ -13,6 +13,95 @@ resume = helpers.load('bootstrap-resume')
 
 
 class Routes(helpers.History):
+    def bridge_fixture(self):
+        code, endpoint, seed, final, path = self.route_fixture()
+        self.git('tag', 'v0.3.8-alpha1', seed)
+        config = dict(mode='bridge', seed=seed, release='v0.3.8-alpha1', entry=code, steps=[endpoint])
+        path.write_text(json.dumps({final: config}))
+        return code, endpoint, seed, final, path, config
+
+    def test_bridge_replays_source_chain_and_rebuilds_merge(self):
+        code, endpoint, seed, final, path, config = self.bridge_fixture()
+        route = plan.load_route(self.repo, final, path)
+        self.assertEqual(plan.ordered_commits(self.repo, seed, final, route), [code, endpoint, final])
+        self.assertEqual(plan.ordered_commits(self.repo, code, final, route), [endpoint, final])
+        self.assertEqual(plan.ordered_commits(self.repo, endpoint, final, route), [final])
+        # Without the explicit edge, the old divergence check still applies.
+        with self.assertRaisesRegex(ValueError, 'diverge'):
+            plan.ordered_commits(self.repo, seed, final)
+        for wrong in [self.base, final]:
+            with self.assertRaisesRegex(ValueError, 'outside'):
+                plan.ordered_commits(self.repo, wrong, final, route)
+
+    def test_bridge_rejects_skipped_entry_wrong_seed_parent_and_tree(self):
+        code, endpoint, seed, final, path, config = self.bridge_fixture()
+        cases = [
+            (dict(entry=endpoint), 'first commit'),
+            (dict(entry=code[:7]), 'full entry'),
+            (dict(seed=self.base), 'does not match'),
+            (dict(seed=self.base, release='v0.3.6'), 'final merge parent'),
+            (dict(steps=[code]), 'forward'),
+            (dict(steps=[seed]), 'first commit|lead forward'),
+            (dict(steps=[endpoint, code]), 'forward'),
+            (dict(mode='typo'), 'Unknown'),
+        ]
+        for change, error in cases:
+            with self.subTest(change=change):
+                path.write_text(json.dumps({final: dict(config, **change)}))
+                with self.assertRaisesRegex(ValueError, error):
+                    plan.load_route(self.repo, final, path)
+        self.git('checkout', '--detach', final)
+        self.change('src/merge-only.wl', 'merge-only source')
+        self.git('reset', '--soft', final)
+        self.git('commit', '--amend', '--no-edit')
+        changed_merge = self.git('rev-parse', 'HEAD')
+        path.write_text(json.dumps({changed_merge: config}))
+        with self.assertRaisesRegex(ValueError, 'identical trees'):
+            plan.load_route(self.repo, changed_merge, path)
+
+    def test_bridge_pins_alpha_and_restores_only_route_snapshots(self):
+        code, endpoint, seed, final, path, config = self.bridge_fixture()
+        route = plan.load_route(self.repo, final, path)
+        alpha = self.release('v0.3.8-alpha1')
+        alpha['prerelease'] = True
+        stable = self.release('v0.3.6')
+        self.assertEqual(plan.choose_seed(self.repo, final, [stable, alpha], ['linux-x64'], route)[1], seed)
+        with self.assertRaisesRegex(ValueError, 'No fallback'):
+            plan.choose_seed(self.repo, final, [stable], ['linux-x64'], route)
+        alpha['assets'] = []
+        with self.assertRaisesRegex(ValueError, 'No fallback'):
+            plan.choose_seed(self.repo, final, [alpha], ['linux-x64'], route)
+        assets = [dict(name='linux-x64-0.3.8-alpha2-snapshot-' + oid[:7] + '.tar.gz')
+                  for oid in [self.base, code, endpoint]]
+        releases = [dict(tag_name='v0.3.8-alpha2-snapshots', draft=False, assets=assets)]
+        selected = resume.select_snapshot(self.repo, final, 'v0.3.8-alpha2', 'linux-x64', releases, route)
+        self.assertEqual(selected['commit'], endpoint)
+        self.assertEqual(selected['commits'], [final])
+        releases[0]['assets'] = assets[:2]
+        self.assertEqual(resume.select_snapshot(self.repo, final, 'v0.3.8-alpha2', 'linux-x64', releases, route)['commits'], [endpoint, final])
+        releases[0]['assets'] = assets[:1]
+        self.assertIsNone(resume.select_snapshot(self.repo, final, 'v0.3.8-alpha2', 'linux-x64', releases, route))
+
+    def test_bridge_cli_uses_published_seed_and_final_merge(self):
+        code, endpoint, seed, final, path, config = self.bridge_fixture()
+        releases = self.repo / 'releases.json'
+        alpha = self.release('v0.3.8-alpha1')
+        alpha['prerelease'] = True
+        releases.write_text(json.dumps([alpha, self.release('v0.3.6')]))
+        output = self.repo / 'github-output'
+        subprocess.run([sys.executable, str(SCRIPTS/'bootstrap-plan.py'), 'select',
+                        '--source', str(self.repo), '--target', final, '--route-file', str(path),
+                        '--releases', str(releases), '--platforms', 'linux-x64',
+                        '--github-output', str(output)], check=True, capture_output=True)
+        fields = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.assertEqual(fields['bootstrap_tag'], 'v0.3.8-alpha1')
+        self.assertEqual(fields['source_base_commit'], seed)
+        self.assertEqual(fields['target_commit'], final)
+        result = subprocess.run([sys.executable, str(SCRIPTS/'bootstrap-plan.py'), 'order',
+                                 '--source', str(self.repo), '--base', seed, '--target', final,
+                                 '--route-file', str(path)], capture_output=True, check=True)
+        self.assertEqual(result.stdout, ('\n'.join([code, endpoint, final])+'\n').encode())
+
     def test_pinned_alpha_builds_final_source_without_history_replay(self):
         code, endpoint, side, final, path = self.route_fixture()
         self.git('tag', 'v0.3.8-alpha1', side)
@@ -107,6 +196,11 @@ class Routes(helpers.History):
         self.assertEqual(workflow.count('--route-file'), 4)
         self.assertEqual(workflow.count('--route-file ../.github/bootstrap-routes.json'), 2)
         self.assertIn('--target "$FINAL_COMMIT" --route-file', workflow)
+        for name in ['release.yml', 'wir-validation.yml']:
+            text = (SCRIPTS.parent/'workflows'/name).read_text(encoding='utf-8')
+            self.assertNotIn('macos-14', text)
+            self.assertIn('macos-15-intel', text)
+            self.assertIn('"runner":"macos-15"', text)
 
     def test_select_cli_binds_version_metadata_to_merge(self):
         code, endpoint, side, final, path = self.route_fixture()
