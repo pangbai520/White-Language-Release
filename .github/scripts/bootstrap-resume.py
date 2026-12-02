@@ -26,14 +26,22 @@ def load(name):
 
 plan = load('bootstrap-plan')
 checkpoint = load('compiler-checkpoint')
+SNAPSHOTS_PER_RELEASE = 250
+RUN_NUMBER = r'[1-9][0-9]*'
+
+
+def snapshot_name_pattern(platform, tag):
+    return re.compile(re.escape(platform + '-' + tag[1:] + '-snapshot-') + r'([0-9a-f]{7,40})\.(zip|tar\.gz)$')
 
 
 def select_snapshot(source, target, tag, platform, releases, route=None):
     target = plan.commit(source, target)
-    pattern = re.compile(re.escape(platform + '-' + tag[1:] + '-snapshot-') + r'([0-9a-f]{7,40})\.(zip|tar\.gz)$')
+    pattern = snapshot_name_pattern(platform, tag)
+    suffix = '-'.join([RUN_NUMBER] * 3)
+    release_tags = re.compile(re.escape(tag + '-snapshots') + r'(?:-' + suffix + r')?')
     candidates = []
     for release in releases:
-        if release.get('tag_name') != tag + '-snapshots' or release.get('draft'):
+        if release.get('draft') or not release_tags.fullmatch(release.get('tag_name') or ''):
             continue
         for asset in release.get('assets', []):
             match = pattern.fullmatch(asset.get('name', ''))
@@ -207,6 +215,27 @@ def snapshot(package, archive, expected):
     partial.replace(archive)
 
 
+def stage_snapshots(directory, repository, tag, run_id, attempt):
+    if not all(re.fullmatch(RUN_NUMBER, value) for value in (run_id, attempt)):
+        raise ValueError('Invalid workflow run ID or attempt for snapshot staging')
+
+    patterns = [snapshot_name_pattern(platform, tag) for platform in plan.ASSETS]
+    files = sorted(path for path in directory.iterdir()
+                   if any(pattern.fullmatch(path.name) for pattern in patterns)
+                   and path.is_file() and not path.is_symlink())
+
+    # A long multi-target bootstrap can exceed GitHub's 1000 assets per release.
+    # Keep every recovered seed, with fresh shards for each attempt so retries
+    # do not replace the only durable copy of an earlier seed.
+    for offset in range(0, len(files), SNAPSHOTS_PER_RELEASE):
+        part = offset // SNAPSHOTS_PER_RELEASE + 1
+        shard = f'{tag}-snapshots-{run_id}-{attempt}-{part}'
+        batch = files[offset:offset + SNAPSHOTS_PER_RELEASE]
+        subprocess.run(['gh', 'release', 'create', shard, '-R', repository, '--prerelease',
+                        '--title', f'snapshots-{tag} ({run_id}.{attempt}/{part})',
+                        *map(str, batch)], check=True)
+
+
 def prepare(args):
     if args.releases:
         releases = list(plan.json_stream(args.releases.read_text(encoding='utf-8')))
@@ -285,6 +314,12 @@ def main():
     save.add_argument('--commit', required=True)
     save.add_argument('--platform', choices=plan.ASSETS, required=True)
     save.add_argument('--tag', required=True)
+    stage = commands.add_parser('stage')
+    stage.add_argument('--directory', type=Path, required=True)
+    stage.add_argument('--repository', required=True)
+    stage.add_argument('--tag', required=True)
+    stage.add_argument('--run-id', required=True)
+    stage.add_argument('--run-attempt', required=True)
     manifest = commands.add_parser('manifest')
     manifest.add_argument('--package', type=Path, required=True)
     manifest.add_argument('--commit', required=True)
@@ -293,10 +328,13 @@ def main():
     args = parser.parse_args()
     if not plan.VERSION.fullmatch(args.tag):
         parser.error('Invalid release tag')
-    if args.command == 'prepare':
+    if args.command in ('prepare', 'stage'):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.repository):
             parser.error('Invalid release repository')
+    if args.command == 'prepare':
         prepare(args)
+    elif args.command == 'stage':
+        stage_snapshots(args.directory, args.repository, args.tag, args.run_id, args.run_attempt)
     elif args.command == 'snapshot':
         snapshot(args.package, args.archive, checkpoint.identity(args.commit, args.platform, args.tag))
     else:

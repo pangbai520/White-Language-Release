@@ -44,6 +44,20 @@ def load_route(repo, target, path):
         return None
     if not isinstance(route, dict):
         raise ValueError("Invalid bootstrap route.")
+    if "extends" in route:
+        previous = route["extends"]
+        if set(route) != {"extends"} or not isinstance(previous, str) or not re.fullmatch(r"[0-9a-f]{40}", previous):
+            raise ValueError("A bootstrap extension requires an exact earlier route target.")
+        previous = commit(repo, previous)
+        if previous == target or not ancestor(repo, previous, target):
+            raise ValueError("A bootstrap extension must move forward from its earlier route target.")
+        inherited = load_route(repo, previous, path)
+        if inherited is None or "entry" not in inherited:
+            raise ValueError("A bootstrap extension requires an existing bridge route.")
+        # Reuse the checked fork/merge bridge and check the new suffix as an
+        # ordinary forward build. The old merge is also a usable repair seed.
+        suffix = ordered_commits(repo, previous, target)
+        return dict(inherited, target=target, commits=inherited["commits"] + suffix)
     seed = route.get("seed", "")
     steps = route.get("steps", [])
     mode = route.get("mode")

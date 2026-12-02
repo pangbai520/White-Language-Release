@@ -105,6 +105,23 @@ class RepairSeeds(unittest.TestCase):
         releases[0]['tag_name'] = 'v0.3.8-alpha2-snapshots'
         self.assertIsNone(self.choose(releases))
 
+    def test_chooses_nearest_seed_across_legacy_release_and_shards(self):
+        legacy = self.releases(self.asset(self.base))
+        shards = [dict(tag_name=self.tag + '-snapshots-46826769932-1-2', draft=False,
+                       assets=[self.asset(self.previous), self.asset(self.target)])]
+        self.assertEqual(self.choose(legacy + shards)['commit'], self.previous)
+        legacy[0]['assets'], shards[0]['assets'] = [self.asset(self.previous)], [self.asset(self.base)]
+        self.assertEqual(self.choose(legacy + shards)['commit'], self.previous)
+
+    def test_ignores_draft_or_malformed_snapshot_shards(self):
+        legacy = self.releases(self.asset(self.base))
+        for suffix, draft in (('-46826769932-1-2', True), ('-46826769932-1', False),
+                              ('-46826769932-0-2', False), ('-46826769932-1-2-1', False)):
+            with self.subTest(suffix=suffix, draft=draft):
+                shard = dict(tag_name=self.tag + '-snapshots' + suffix, draft=draft,
+                             assets=[self.asset(self.previous)])
+                self.assertEqual(self.choose(legacy + [shard])['commit'], self.base)
+
     def test_draft_manifest_records_the_source_commit(self):
         metadata = self.identity()
         data = json.dumps(metadata).encode()
@@ -131,7 +148,7 @@ class RepairSeeds(unittest.TestCase):
     def test_workflow_keeps_seeds_before_tests_and_defaults_to_all(self):
         workflow = (Path(__file__).resolve().parents[1] / 'workflows/release.yml').read_text(encoding='utf-8')
         self.assertIn('        default: all', workflow)
-        self.assertIn('inputs.operation == \'repair\' && steps.restore-compiler.outputs.cache-hit != \'true\'', workflow)
+        self.assertIn("(inputs.operation == 'repair' || inputs.operation == 'validate') && steps.restore-compiler.outputs.cache-hit != 'true'", workflow)
         self.assertLess(workflow.index('Resume repair from an ancestor snapshot'),
                         workflow.index('[Windows] Bootstrap Compiler'))
         self.assertLess(workflow.index('Keep the final compiler as a repair seed'),
@@ -146,6 +163,31 @@ class RepairSeeds(unittest.TestCase):
         self.assertLess(cleanup, workflow.index('      - name: "[Windows] Create Portable Zip"'))
         self.assertIn('          rm -f release_pkg/build.json', workflow)
         self.assertIn('          rm -f "$ARM_ENV/build.json"\n          tar -czf', workflow)
+
+    def test_workflow_stages_shards_without_weakening_publication_verification(self):
+        workflow = (Path(__file__).resolve().parents[1] / 'workflows/release.yml').read_text(encoding='utf-8')
+        publish = workflow.split('  publish-release:', 1)[1]
+        self.assertIn('          ref: ${{ github.sha }}', publish)
+        self.assertIn('bootstrap-resume.py stage --directory all_snapshots', publish)
+        self.assertLess(publish.index('Recover snapshots from the previous run'),
+                        publish.index('Stage bootstrap snapshots'))
+        self.assertLess(publish.index('Stage bootstrap snapshots'),
+                        publish.index('Verify and publish the complete release'))
+        self.assertIn('echo "complete=false" >> "$GITHUB_OUTPUT"', publish)
+        self.assertIn('this build has failed or cancelled validation', publish)
+        self.assertIn('The draft has $missing missing asset(s).', publish)
+
+    def test_validation_uses_source_commit_and_never_runs_publication(self):
+        workflow = (Path(__file__).resolve().parents[1] / 'workflows/release.yml').read_text(encoding='utf-8')
+        self.assertIn('ref: ${{ steps.config.outputs.source_ref }}', workflow)
+        self.assertIn('merge-base --is-ancestor "refs/tags/$TARGET_TAG" "$TARGET_SOURCE"', workflow)
+        self.assertEqual(workflow.count('git checkout --detach "$FINAL_COMMIT"'), 2)
+        self.assertIn('if: always() && needs.prepare-release.outputs.publish == \'true\'', workflow)
+        self.assertIn('if: github.event_name == \'workflow_dispatch\' && inputs.operation == \'sync-r2\'', workflow)
+        resume_step = workflow.split('      - name: Resume repair from an ancestor snapshot', 1)[1].split('      - name:', 1)[0]
+        self.assertIn("inputs.operation == 'validate'", resume_step)
+        self.assertIn('bootstrap-resume.py prepare --source source_repo --target "$TARGET_COMMIT"', resume_step)
+        self.assertIn('--tag "$TARGET_REF"', resume_step)
 
     def test_snapshot_round_trip_verifies_metadata_and_binary(self):
         package = self.package()
@@ -220,6 +262,41 @@ class RepairSeeds(unittest.TestCase):
             output.writestr('std/A.wl', b'b')
         with self.assertRaisesRegex(ValueError, 'Duplicate'):
             resume.extract(archive, self.root / 'extracted')
+
+
+class SnapshotStaging(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='white-stage-seeds-')
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+
+    def stage(self, attempt='1'):
+        resume.stage_snapshots(self.directory, 'owner/releases', 'v0.3.8-alpha2', '46826769932', attempt)
+
+    def test_bounds_shard_size_and_preserves_every_snapshot_in_name_order(self):
+        names = [f'windows-x64-0.3.8-alpha2-snapshot-{i:07x}.zip' for i in range(1000)]
+        names.append('macos-x64-0.3.8-alpha2-snapshot-3f46a5a.tar.gz')
+        for name in reversed(names):
+            (self.directory / name).touch()
+        (self.directory / 'windows-x64-0.3.8-alpha1-snapshot-0000000.zip').touch()
+        (self.directory / 'windows-x64-0.3.8-alpha2-snapshot-0000000.zip.part').touch()
+
+        with patch.object(resume.subprocess, 'run') as gh:
+            self.stage()
+        commands = [call.args[0] for call in gh.call_args_list]
+        self.assertEqual([len(command[9:]) for command in commands], [250, 250, 250, 250, 1])
+        self.assertEqual([command[3] for command in commands],
+                         [f'v0.3.8-alpha2-snapshots-46826769932-1-{part}' for part in range(1, 6)])
+        self.assertEqual([Path(file).name for command in commands for file in command[9:]], sorted(names))
+        self.assertTrue(all(command[:3] == ['gh', 'release', 'create'] for command in commands))
+
+    def test_empty_staging_creates_no_release_and_retry_uses_new_shard(self):
+        with patch.object(resume.subprocess, 'run') as gh:
+            self.stage()
+            gh.assert_not_called()
+            (self.directory / 'macos-x64-0.3.8-alpha2-snapshot-3f46a5a.tar.gz').touch()
+            self.stage(attempt='2')
+            self.assertEqual(gh.call_args.args[0][3], 'v0.3.8-alpha2-snapshots-46826769932-2-1')
 
 
 if __name__ == '__main__':

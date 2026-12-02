@@ -13,10 +13,15 @@ on:
         type: choice
         options:
           - repair
+          - validate
           - sync-r2
         default: repair
       release_tag:
-        description: Release tag to repair (v0.X.X)
+        description: Release tag to repair or validate (v0.X.X)
+        type: string
+        required: false
+      source_commit:
+        description: Exact descendant source SHA (validate only, never published)
         type: string
         required: false
       source_run_id:
@@ -66,9 +71,11 @@ jobs:
           REQUESTED_OPERATION: ${{ inputs.operation }}
           REQUESTED_TAG: ${{ inputs.release_tag }}
           REQUESTED_PLATFORM: ${{ inputs.platform }}
+          REQUESTED_SOURCE: ${{ inputs.source_commit }}
         run: |
           all_targets='[{"os_name":"windows-x64","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x64-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-x86_64.zip","archive_name":"llvm.zip","target_arch":"x86_64","package_arch":"x64","windows_target_dir":"x86_64-w64-mingw32"},{"os_name":"windows-x32","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x32-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-i686.zip","archive_name":"llvm.zip","target_arch":"i686","package_arch":"x32","windows_target_dir":"i686-w64-mingw32"},{"os_name":"macos-arm64","runner":"macos-15","artifact":"whitelang-macos-arm64.tar.gz","llvm_repo":"llvm/llvm-project","llvm_tag":"llvmorg-22.1.8","asset_keyword":"macOS-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"},{"os_name":"macos-x64","runner":"macos-15-intel","artifact":"whitelang-macos-x64.tar.gz","archive_name":"llvm.tar.xz","target_arch":"x86_64","reuse_toolchain":true},{"os_name":"linux-x64","runner":"ubuntu-latest","artifact":"whitelang-linux-x64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-X64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"x86_64"},{"os_name":"linux-x86","runner":"ubuntu-latest","artifact":"whitelang-linux-x86.tar.gz","archive_name":"llvm.tar.xz","target_arch":"i686","reuse_toolchain":true},{"os_name":"linux-arm64","runner":"ubuntu-24.04-arm","artifact":"whitelang-linux-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"}]'
 
+          source_ref=""
           if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
             release_tag="$GITHUB_REF_NAME"
             platform=all
@@ -76,11 +83,11 @@ jobs:
             build_armv7=true
             publish=true
             full_release=true
-          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$REQUESTED_OPERATION" = repair ]; then
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && { [ "$REQUESTED_OPERATION" = repair ] || [ "$REQUESTED_OPERATION" = validate ]; }; then
             release_tag="$REQUESTED_TAG"
             platform="$REQUESTED_PLATFORM"
             if ! printf '%s\n' "$release_tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
-              echo "::error::A valid release_tag is required for a repair build."
+              echo "::error::A valid release_tag is required for a repair or validation build."
               exit 1
             fi
             full_release=false
@@ -100,6 +107,17 @@ jobs:
               build_armv7=false
             fi
             publish=true
+            if [ "$REQUESTED_OPERATION" = validate ]; then
+              if ! [[ "$REQUESTED_SOURCE" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::Validation requires a full source_commit SHA."
+                exit 1
+              fi
+              source_ref="$REQUESTED_SOURCE"
+              publish=false
+            elif [ -n "$REQUESTED_SOURCE" ]; then
+              echo "::error::source_commit is only allowed for validation."
+              exit 1
+            fi
           else
             release_tag=""
             platform=none
@@ -115,6 +133,7 @@ jobs:
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "source_ref=${source_ref:-$release_tag}" >> "$GITHUB_OUTPUT"
           echo "version=${release_tag#v}" >> "$GITHUB_OUTPUT"
           echo "platform=$platform" >> "$GITHUB_OUTPUT"
           echo "build_armv7=$build_armv7" >> "$GITHUB_OUTPUT"
@@ -125,46 +144,51 @@ jobs:
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release scripts
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.release_tag != ''
         uses: actions/checkout@v4
 
       - name: Set up Python
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.release_tag != ''
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Checkout source history
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.release_tag != ''
         uses: actions/checkout@v4
         with:
           repository: whitelanguage/white
-          ref: ${{ steps.config.outputs.release_tag }}
+          ref: ${{ steps.config.outputs.source_ref }}
           path: source_repo
           fetch-depth: 0
 
       - name: Test release helpers
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.release_tag != ''
         run: |
           python .github/scripts/test_workflows.py -v
           python .github/scripts/test_bootstrap_resume.py -v
           python .github/scripts/test_bootstrap_routes.py -v
 
       - name: Select a compatible published bootstrap
-        if: steps.config.outputs.publish == 'true'
+        if: steps.config.outputs.release_tag != ''
         id: bootstrap
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ steps.config.outputs.release_tag }}
+          TARGET_SOURCE: ${{ steps.config.outputs.source_ref }}
           TARGET_MATRIX: ${{ steps.config.outputs.matrix }}
           BUILD_ARMV7: ${{ steps.config.outputs.build_armv7 }}
         run: |
           set -euo pipefail
+          if [ "$TARGET_SOURCE" != "$TARGET_TAG" ] && ! git -C source_repo merge-base --is-ancestor "refs/tags/$TARGET_TAG" "$TARGET_SOURCE"; then
+            echo "::error::Validation source must descend from the requested release tag."
+            exit 1
+          fi
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
           platforms=$(printf '%s' "$TARGET_MATRIX" | jq -r 'map(.os_name) | join(",")')
           if [ "$BUILD_ARMV7" = true ]; then platforms="$platforms,linux-armv7"; fi
-          python .github/scripts/bootstrap-plan.py select --source source_repo --target "$TARGET_TAG" \
+          python .github/scripts/bootstrap-plan.py select --source source_repo --target "$TARGET_SOURCE" \
             --route-file .github/bootstrap-routes.json \
             --releases releases.json --platforms "$platforms" \
             --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
@@ -326,6 +350,27 @@ jobs:
           sudo dpkg --add-architecture i386
           sudo apt-get update
           sudo apt-get install -y gcc-multilib libc6:i386 libc6-dev:i386 libstdc++6:i386
+
+      - name: "[Linux x86] Stage the final Clang and LLD"
+        id: stage-linux-x86-tools
+        if: matrix.os_name == 'linux-x86'
+        shell: bash
+        run: |
+          mkdir .linux-x86-llvm
+          docker run --rm --platform linux/386 \
+            --mount "type=bind,src=$PWD/.github/scripts/setup-linux-x86-clang.sh,dst=/setup.sh,readonly" \
+            --mount "type=bind,src=$PWD/.linux-x86-llvm,dst=/out" \
+            i386/debian:bookworm-slim /bin/sh /setup.sh /out
+          CLANG="$PWD/.linux-x86-llvm/bin/clang"
+          VERSIONS=$("$CLANG" --version | sed -n '1p'; "$PWD/.linux-x86-llvm/bin/ld.lld" --version)
+          printf '%s\n' "$VERSIONS"
+          echo "identity=$(printf '%s\n' "$VERSIONS" | sha256sum | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          PROBE=$(printf '#include <stddef.h>\nsize_t size(void) { return sizeof(void *); }\n' |
+            "$CLANG" --target=i686-unknown-linux-gnu -x c -S -emit-llvm -o - -)
+          if ! grep -Fq 'i128:128' <<< "$PROBE"; then
+            echo "::error::Packaged Linux x86 Clang does not preserve 16-byte i128 alignment."
+            exit 1
+          fi
 
       - name: Find LLVM release asset
         id: get_llvm
@@ -516,7 +561,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .bootstrap-checkpoint
-          key: bootstrap-v1-${{ matrix.os_name }}-${{ env.TARGET_REF }}-${{ env.TARGET_COMMIT }}-${{ hashFiles('.github/scripts/compiler-checkpoint.py') }}
+          key: bootstrap-v1-${{ matrix.os_name }}-${{ env.TARGET_REF }}-${{ env.TARGET_COMMIT }}-${{ hashFiles('.github/scripts/compiler-checkpoint.py') }}${{ matrix.os_name == 'linux-x86' && format('-clang19-{0}-{1}', hashFiles('.github/scripts/setup-linux-x86-clang.sh'), steps.stage-linux-x86-tools.outputs.identity) || '' }}
 
       - name: Check the restored compiler
         if: steps.restore-compiler.outputs.cache-hit == 'true'
@@ -524,9 +569,14 @@ jobs:
         run: |
           python .github/scripts/compiler-checkpoint.py restore --package release_pkg --checkpoint .bootstrap-checkpoint \
             --commit "$TARGET_COMMIT" --platform "${{ matrix.os_name }}" --version "$TARGET_REF"
+          if [ "${{ matrix.os_name }}" = linux-x86 ]; then
+            # Compiler checkpoints do not contain the tools directory.
+            mv release_pkg/tools/llvm .linux-x86-seed-llvm
+            mv .linux-x86-llvm release_pkg/tools/llvm
+          fi
 
       - name: Resume repair from an ancestor snapshot
-        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'repair' && steps.restore-compiler.outputs.cache-hit != 'true'
+        if: github.event_name == 'workflow_dispatch' && (inputs.operation == 'repair' || inputs.operation == 'validate') && steps.restore-compiler.outputs.cache-hit != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -762,7 +812,7 @@ jobs:
             python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-workspace.py" retire --root "$GITHUB_WORKSPACE" --env "$PREVIOUS_ENV" --active "$ACTIVE_ENV"
             python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-workspace.py" report --root "$GITHUB_WORKSPACE"
           done
-          git checkout ${{ env.TARGET_REF }}
+          git checkout --detach "$FINAL_COMMIT"
           stamp_release_metadata
 
           echo "================================================"
@@ -1047,12 +1097,21 @@ jobs:
             python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-workspace.py" retire --root "$GITHUB_WORKSPACE" --env "$PREVIOUS_ENV" --active "$ACTIVE_ENV"
             python "$GITHUB_WORKSPACE/.github/scripts/bootstrap-workspace.py" report --root "$GITHUB_WORKSPACE"
           done
-          git checkout ${{ env.TARGET_REF }}
+          git checkout --detach "$FINAL_COMMIT"
           stamp_release_metadata
 
           echo "================================================"
           echo " Starting Compiler Idempotency Check (LLVM IR)"
           echo "================================================"
+          if [ "${{ matrix.os_name }}" = linux-x86 ]; then
+            # Replay the historical route with its original toolchain. The
+            # release compiler and tests use the checked i128-aware pair.
+            mv ../release_pkg/tools/llvm ../.linux-x86-seed-llvm
+            mv ../.linux-x86-llvm ../release_pkg/tools/llvm
+            if [ -f runtime/wl_runtime.c ] && [ -f ../release_pkg/runtime/wl_runtime.o ]; then
+              "$GLOBAL_LLVM_BIN/clang" -c runtime/wl_runtime.c -o ../release_pkg/runtime/wl_runtime.o -O2
+            fi
+          fi
           export WL_PATH="$PWD/../release_pkg"
           WLC_CURRENT="$PWD/../release_pkg/bin/wlc"
           WLC_NEXT="$PWD/../release_pkg/bin/wlc_next"
@@ -1816,6 +1875,12 @@ jobs:
     outputs:
       complete: ${{ steps.verify.outputs.complete }}
     steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Locate the original release run
         id: source-run
         if: needs.prepare-release.outputs.full_release != 'true'
@@ -1921,15 +1986,9 @@ jobs:
           if [ -d current_snapshots ]; then
             find current_snapshots -maxdepth 1 -type f -exec cp -f {} all_snapshots/ \;
           fi
-          shopt -s nullglob
-          snapshots=(all_snapshots/*)
-          if [ ${#snapshots[@]} -eq 0 ]; then exit 0; fi
-
-          SNAPSHOT_TAG="${TARGET_REF}-snapshots"
-          if ! gh release view "$SNAPSHOT_TAG" -R ${{ github.repository }} >/dev/null 2>&1; then
-            gh release create "$SNAPSHOT_TAG" -R ${{ github.repository }} --prerelease --title "snapshots-${TARGET_REF}"
-          fi
-          gh release upload "$SNAPSHOT_TAG" -R ${{ github.repository }} "${snapshots[@]}" --clobber
+          python .github/scripts/bootstrap-resume.py stage --directory all_snapshots \
+            --repository "$GITHUB_REPOSITORY" --tag "$TARGET_REF" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
 
       - name: Verify and publish the complete release
         id: verify

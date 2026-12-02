@@ -33,6 +33,35 @@ class Routes(helpers.History):
             with self.assertRaisesRegex(ValueError, 'outside'):
                 plan.ordered_commits(self.repo, wrong, final, route)
 
+    def test_extension_keeps_original_bridge_and_accepts_old_merge_seed(self):
+        code, endpoint, seed, final, path, config = self.bridge_fixture()
+        fixed = self.change('src/repair.wl', 'repair')
+        path.write_text(json.dumps({final: config, fixed: {'extends': final}}))
+        route = plan.load_route(self.repo, fixed, path)
+        self.assertEqual(route['release'], 'v0.3.8-alpha1')
+        self.assertEqual(plan.ordered_commits(self.repo, seed, fixed, route), [code, endpoint, final, fixed])
+        self.assertEqual(plan.ordered_commits(self.repo, final, fixed, route), [fixed])
+        releases = [dict(tag_name='v0.3.8-alpha2-snapshots', draft=False, assets=[
+            dict(name='linux-x64-0.3.8-alpha2-snapshot-'+final[:7]+'.tar.gz')])]
+        selected = resume.select_snapshot(self.repo, fixed, 'v0.3.8-alpha2', 'linux-x64', releases, route)
+        self.assertEqual(selected['commits'], [fixed])
+
+    def test_extension_rejects_missing_bridge_and_backward_or_divergent_paths(self):
+        code, endpoint, seed, final, path, config = self.bridge_fixture()
+        fixed = self.change('src/repair.wl', 'repair')
+        for earlier, error in ((endpoint, 'existing bridge'), (fixed, 'move forward'), (final[:7], 'exact earlier')):
+            with self.subTest(earlier=earlier):
+                path.write_text(json.dumps({final: config, fixed: {'extends': earlier}}))
+                with self.assertRaisesRegex(ValueError, error):
+                    plan.load_route(self.repo, fixed, path)
+        self.git('checkout', '-b', 'second-repair', final)
+        second = self.change('src/second-repair.wl', 'second repair')
+        self.git('merge', '--no-ff', fixed, '-m', 'divergent source repairs')
+        target = self.git('rev-parse', 'HEAD')
+        path.write_text(json.dumps({final: config, target: {'extends': final}}))
+        with self.assertRaisesRegex(ValueError, 'diverge'):
+            plan.load_route(self.repo, target, path)
+
     def test_bridge_rejects_skipped_entry_wrong_seed_parent_and_tree(self):
         code, endpoint, seed, final, path, config = self.bridge_fixture()
         cases = [

@@ -31,6 +31,30 @@ workspace = load("bootstrap-workspace")
 checkpoint = load("compiler-checkpoint")
 
 
+class LinuxX86Toolchain(unittest.TestCase):
+    def test_i386_bundle_replaces_seed_tools_only_at_final_check(self):
+        workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
+        stage = workflow.split('      - name: "[Linux x86] Stage the final Clang and LLD"', 1)[1].split('      - name:', 1)[0]
+        self.assertIn("if: matrix.os_name == 'linux-x86'", stage)
+        self.assertIn('i386/debian:bookworm-slim', stage)
+        self.assertIn("grep -Fq 'i128:128'", stage)
+
+        unix = workflow.split('      - name: "[Unix] Bootstrap Compiler & Build Runtime"', 1)[1].split('      - name:', 1)[0]
+        promote = 'mv ../.linux-x86-llvm ../release_pkg/tools/llvm'
+        self.assertEqual(unix.count(promote), 1)
+        self.assertLess(unix.index('git checkout --detach "$FINAL_COMMIT"'), unix.index(promote))
+        self.assertLess(unix.index(promote), unix.index('emit_compiler_ir "$WLC_CURRENT"'))
+        self.assertIn('No native C runtime in this release; determinism check skipped.', unix)
+
+    def test_cache_hit_still_uses_i386_tools_and_misses_old_i386_cache(self):
+        workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
+        restore = workflow.split('      - name: Restore completed compiler bootstrap', 1)[1].split('      - name: Resume repair', 1)[0]
+        self.assertIn("matrix.os_name == 'linux-x86' && format('-clang19-{0}-{1}', hashFiles('.github/scripts/setup-linux-x86-clang.sh'), steps.stage-linux-x86-tools.outputs.identity) || ''", restore)
+        self.assertIn('if: steps.restore-compiler.outputs.cache-hit == \'true\'', restore)
+        self.assertIn('if [ "${{ matrix.os_name }}" = linux-x86 ]; then', restore)
+        self.assertIn('mv .linux-x86-llvm release_pkg/tools/llvm', restore)
+
+
 def bash_program():
     bash = shutil.which("bash")
     if sys.platform == "win32":
