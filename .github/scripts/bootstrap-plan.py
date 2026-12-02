@@ -32,8 +32,61 @@ def ancestor(repo, older, newer):
     return result.returncode == 0
 
 
-def ordered_commits(repo, base, target):
+def load_route(repo, target, path):
+    if path is None:
+        return None
+    routes = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(routes, dict):
+        raise ValueError("Bootstrap routes must be keyed by final source commit.")
+    target = commit(repo, target)
+    route = routes.get(target)
+    if route is None:
+        return None
+    if not isinstance(route, dict):
+        raise ValueError("Invalid bootstrap route.")
+    seed = route.get("seed", "")
+    steps = route.get("steps", [])
+    if route.get("mode") == "direct":
+        release = route.get("release", "")
+        if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{40}", seed) or steps or not isinstance(release, str) or not VERSION.fullmatch(release):
+            raise ValueError("A direct bootstrap requires an exact release and full seed commit, without intermediate steps.")
+        seed = commit(repo, seed)
+        if seed == target or commit(repo, release) != seed:
+            raise ValueError("The pinned bootstrap release does not match the seed source.")
+        return dict(seed=seed, release=release, target=target, commits=[target])
+    if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{40}", seed) or not isinstance(steps, list) or not steps or not all(
+            isinstance(step, str) and re.fullmatch(r"[0-9a-f]{40}", step) for step in steps):
+        raise ValueError("A bootstrap route requires full seed and step commits.")
+    seed = commit(repo, seed)
+    previous = seed
+    path_commits = []
+    for step in steps:
+        step = commit(repo, step)
+        if step == previous or not ancestor(repo, previous, step):
+            raise ValueError("Bootstrap route steps must move forward from the selected seed.")
+        # Each leg must satisfy the same source-history checks as a linear build.
+        path_commits.extend(ordered_commits(repo, previous, step))
+        previous = step
+    parents = git(repo, "show", "-s", "--format=%P", target).stdout.split()
+    if len(parents) < 2 or previous not in parents:
+        raise ValueError("Bootstrap route must end at a direct parent of the final merge.")
+    if git(repo, "rev-parse", previous + "^{tree}").stdout != git(repo, "rev-parse", target + "^{tree}").stdout:
+        raise ValueError("Bootstrap route parent and final merge must have identical trees.")
+    return dict(seed=seed, steps=steps, target=target, commits=path_commits + [target])
+
+
+def ordered_commits(repo, base, target, route=None):
     base, target = commit(repo, base), commit(repo, target)
+    if route is not None:
+        if target != route["target"]:
+            raise ValueError("Bootstrap route belongs to another target.")
+        path = route["commits"]
+        # Even an identical tree is rebuilt under the release merge's own SHA.
+        if base == route["seed"]:
+            return path
+        if base not in path[:-1]:
+            raise ValueError("Bootstrap seed or snapshot is outside the explicit route.")
+        return path[path.index(base) + 1:]
     if not ancestor(repo, base, target):
         raise ValueError("The bootstrap seed is not an ancestor of the requested source.")
     result = []
@@ -62,16 +115,19 @@ def json_stream(text):
         yield from value if isinstance(value, list) else [value]
 
 
-def choose_seed(repo, target, releases, platforms):
+def choose_seed(repo, target, releases, platforms, route=None):
     target = commit(repo, target)
     candidates = []
     for release in releases:
         tag = release.get("tag_name", "")
-        if not VERSION.fullmatch(tag) or release.get("draft") or release.get("prerelease"):
+        pinned = route is not None and route.get("release") == tag
+        if route is not None and route.get("release") and not pinned:
+            continue
+        if not VERSION.fullmatch(tag) or release.get("draft") or (release.get("prerelease") and not pinned):
             continue
         # Do not trust the prerelease bit alone, old releases may have been
         # published with the wrong flag by an earlier workflow.
-        if "-" in tag.split("+", 1)[0]:
+        if "-" in tag.split("+", 1)[0] and not pinned:
             continue
         names = [asset["name"] if isinstance(asset, dict) else asset for asset in release.get("assets", [])]
         if not all(any(fnmatch.fnmatchcase(name, ASSETS[platform].replace("*", tag[1:])) for name in names)
@@ -81,11 +137,15 @@ def choose_seed(repo, target, releases, platforms):
             source = commit(repo, tag)
         except subprocess.CalledProcessError:
             continue
-        if source == target or not ancestor(repo, source, target):
+        if source == target or (not pinned and not ancestor(repo, source, target)):
+            continue
+        if route is not None and source != route["seed"]:
             continue
         distance = int(git(repo, "rev-list", "--count", f"{source}..{target}").stdout)
         candidates.append((distance, tag, source))
     if not candidates:
+        if route is not None and route.get("release"):
+            raise ValueError("Pinned bootstrap release " + route["release"] + " is unavailable or lacks the requested platform assets. No fallback seed will be used.")
         raise ValueError("No published stable ancestor has all requested platform assets. "
                          "Check the source tags and release assets, no unrelated seed will be used.")
     _, tag, source = min(candidates)
@@ -106,19 +166,22 @@ def main():
     order.add_argument("--source", type=Path, required=True)
     order.add_argument("--base", required=True)
     order.add_argument("--target", required=True)
+    order.add_argument("--route-file", type=Path)
+    select.add_argument("--route-file", type=Path)
     args = parser.parse_args()
+    route = load_route(args.source, args.target, args.route_file)
     if args.operation == "order":
         # Git Bash retains CR in word splitting, emit the revision protocol as
         # bytes so Windows text-mode stdout cannot turn LF into CRLF.
-        commits = ordered_commits(args.source, args.base, args.target)
+        commits = ordered_commits(args.source, args.base, args.target, route)
         sys.stdout.buffer.write("".join(oid + "\n" for oid in commits).encode("ascii"))
         return
     platforms = args.platforms.split(",")
     if not platforms or any(platform not in ASSETS for platform in platforms):
         raise ValueError("Unknown bootstrap platform list.")
     tag, source, target = choose_seed(args.source, args.target,
-                                      json_stream(args.releases.read_text(encoding="utf-8")), platforms)
-    commits = ordered_commits(args.source, source, target)
+                                      json_stream(args.releases.read_text(encoding="utf-8")), platforms, route)
+    commits = ordered_commits(args.source, source, target, route)
     with args.github_output.open("a", encoding="utf-8") as stream:
         stream.write(f"bootstrap_tag={tag}\nsource_base_commit={source}\ntarget_commit={target}\n")
     summary = ["### Bootstrap plan", "", f"- Seed release: `{tag}`", f"- Seed source: `{source}`",

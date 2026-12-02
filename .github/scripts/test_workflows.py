@@ -50,6 +50,8 @@ class History(unittest.TestCase):
         self.git("config", "user.name", "CI test")
         self.git("config", "user.email", "ci@example.invalid")
         self.git("config", "commit.gpgsign", "false")
+        self.git("config", "tag.gpgsign", "false")
+        self.git("config", "core.editor", "true")
         self.git("config", "core.autocrlf", "false")
         self.base = self.change("src/wlc.wl", "seed")
         self.git("tag", "v0.3.6")

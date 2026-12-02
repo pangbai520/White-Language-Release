@@ -28,7 +28,7 @@ plan = load('bootstrap-plan')
 checkpoint = load('compiler-checkpoint')
 
 
-def select_snapshot(source, target, tag, platform, releases):
+def select_snapshot(source, target, tag, platform, releases, route=None):
     target = plan.commit(source, target)
     pattern = re.compile(re.escape(platform + '-' + tag[1:] + '-snapshot-') + r'([0-9a-f]{7,40})\.(zip|tar\.gz)$')
     candidates = []
@@ -47,12 +47,17 @@ def select_snapshot(source, target, tag, platform, releases):
             # the normal exact-commit checkpoint handles that separate fast path.
             if base == target or not plan.ancestor(source, base, target):
                 continue
+            if route is not None:
+                try:
+                    plan.ordered_commits(source, base, target, route)
+                except ValueError:
+                    continue
             distance = int(plan.git(source, 'rev-list', '--count', base + '..' + target).stdout)
             candidates.append((distance, base, asset))
     if not candidates:
         return None
     _, base, asset = min(candidates, key=lambda item: (item[0], item[1]))
-    commits = plan.ordered_commits(source, base, target)
+    commits = plan.ordered_commits(source, base, target, route)
     return dict(commit=base, target=target, asset=asset, commits=commits)
 
 
@@ -214,7 +219,8 @@ def prepare(args):
         print('Draft asset source: ' + origin)
     elif any(release.get('draft') and (release.get('tag_name') == args.tag or release.get('name') == 'White Language ' + args.tag[1:]) for release in releases):
         print('Draft has no source manifest, resolving snapshot ancestry from Git instead.')
-    selected = select_snapshot(args.source, target, args.tag, args.platform, releases)
+    route = plan.load_route(args.source, target, args.route_file)
+    selected = select_snapshot(args.source, target, args.tag, args.platform, releases, route)
     if selected is None:
         print('No matching ancestor snapshot, using the published bootstrap plan.')
         return
@@ -272,6 +278,7 @@ def main():
     repair.add_argument('--github-env', type=Path, required=True)
     repair.add_argument('--summary', type=Path)
     repair.add_argument('--releases', type=Path)
+    repair.add_argument('--route-file', type=Path)
     save = commands.add_parser('snapshot')
     save.add_argument('--package', type=Path, required=True)
     save.add_argument('--archive', type=Path, required=True)

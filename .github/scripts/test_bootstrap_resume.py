@@ -29,6 +29,8 @@ class RepairSeeds(unittest.TestCase):
         self.git('config', 'user.name', 'CI test')
         self.git('config', 'user.email', 'ci@example.invalid')
         self.git('config', 'commit.gpgsign', 'false')
+        self.git('config', 'tag.gpgsign', 'false')
+        self.git('config', 'core.editor', 'true')
         self.git('config', 'core.autocrlf', 'false')
         (self.source / 'std').mkdir()
         (self.source / 'std/prelude.wl').write_text('const value: Int = 1;\n')

@@ -148,6 +148,7 @@ jobs:
         run: |
           python .github/scripts/test_workflows.py -v
           python .github/scripts/test_bootstrap_resume.py -v
+          python .github/scripts/test_bootstrap_routes.py -v
 
       - name: Select a compatible published bootstrap
         if: steps.config.outputs.publish == 'true'
@@ -164,6 +165,7 @@ jobs:
           platforms=$(printf '%s' "$TARGET_MATRIX" | jq -r 'map(.os_name) | join(",")')
           if [ "$BUILD_ARMV7" = true ]; then platforms="$platforms,linux-armv7"; fi
           python .github/scripts/bootstrap-plan.py select --source source_repo --target "$TARGET_TAG" \
+            --route-file .github/bootstrap-routes.json \
             --releases releases.json --platforms "$platforms" \
             --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
@@ -518,6 +520,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python .github/scripts/bootstrap-resume.py prepare --source source_repo --target "$TARGET_COMMIT" \
+            --route-file .github/bootstrap-routes.json \
             --tag "$TARGET_REF" --platform "${{ matrix.os_name }}" --package boot_env \
             --repository "$GITHUB_REPOSITORY" --github-env "$GITHUB_ENV" --summary "$GITHUB_STEP_SUMMARY"
 
@@ -569,7 +572,7 @@ jobs:
           RELEASE_TAG="$TARGET_REF"
           VERSION_NO_V="${RELEASE_TAG#v}"
           FINAL_COMMIT="$TARGET_COMMIT"
-          COMMITS=$(python ../.github/scripts/bootstrap-plan.py order --source . --base "$SOURCE_BASE_COMMIT" --target "$FINAL_COMMIT")
+          COMMITS=$(python ../.github/scripts/bootstrap-plan.py order --source . --base "$SOURCE_BASE_COMMIT" --target "$FINAL_COMMIT" --route-file ../.github/bootstrap-routes.json)
           COMMIT_DATE=$(git show -s --format=%cs "$FINAL_COMMIT")
 
           if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
@@ -850,7 +853,7 @@ jobs:
           RELEASE_TAG="$TARGET_REF"
           VERSION_NO_V="${RELEASE_TAG#v}"
           FINAL_COMMIT="$TARGET_COMMIT"
-          COMMITS=$(python ../.github/scripts/bootstrap-plan.py order --source . --base "$SOURCE_BASE_COMMIT" --target "$FINAL_COMMIT")
+          COMMITS=$(python ../.github/scripts/bootstrap-plan.py order --source . --base "$SOURCE_BASE_COMMIT" --target "$FINAL_COMMIT" --route-file ../.github/bootstrap-routes.json)
           COMMIT_DATE=$(git show -s --format=%cs "$FINAL_COMMIT")
 
           if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
