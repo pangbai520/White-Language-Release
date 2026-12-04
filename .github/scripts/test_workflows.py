@@ -32,6 +32,14 @@ checkpoint = load("compiler-checkpoint")
 
 
 class LinuxX86Toolchain(unittest.TestCase):
+    def test_i386_package_downloads_use_the_runner_network(self):
+        workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
+        commands = [line for line in workflow.splitlines() if 'docker run --rm --platform linux/386' in line]
+        setup = next(line for line in commands if 'PYTHON_OUTPUT=' not in line)
+        ffi = next(line for line in commands if 'PYTHON_OUTPUT=' in line)
+        self.assertIn('--network host', setup)
+        self.assertIn('--network host', ffi)
+
     def test_i386_bundle_replaces_seed_tools_only_at_final_check(self):
         workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
         stage = workflow.split('      - name: "[Linux x86] Stage the final Clang and LLD"', 1)[1].split('      - name:', 1)[0]

@@ -357,7 +357,8 @@ jobs:
         shell: bash
         run: |
           mkdir .linux-x86-llvm
-          docker run --rm --platform linux/386 \
+          # Debian package downloads need the runner's DNS, the Docker bridge failed to resolve it.
+          docker run --rm --platform linux/386 --network host \
             --mount "type=bind,src=$PWD/.github/scripts/setup-linux-x86-clang.sh,dst=/setup.sh,readonly" \
             --mount "type=bind,src=$PWD/.linux-x86-llvm,dst=/out" \
             i386/debian:bookworm-slim /bin/sh /setup.sh /out
@@ -1503,7 +1504,7 @@ jobs:
           grep -Fq "PASS:" <<< "$C_OUTPUT"
 
           if [ "${{ matrix.os_name }}" == "linux-x86" ]; then
-            PYTHON_OUTPUT=$(docker run --rm --platform linux/386 -v "$PWD:/ffi" -w /ffi i386/debian:bookworm-slim sh -c 'timeout 300s sh -c "apt-get update >/dev/null && apt-get install -y --no-install-recommends python3 >/dev/null" && LD_LIBRARY_PATH=/ffi timeout 90s python3 test_dll_host.py' 2>&1)
+            PYTHON_OUTPUT=$(docker run --rm --platform linux/386 --network host -v "$PWD:/ffi" -w /ffi i386/debian:bookworm-slim sh -c 'timeout 300s sh -c "apt-get update >/dev/null && apt-get install -y --no-install-recommends python3 >/dev/null" && LD_LIBRARY_PATH=/ffi timeout 90s python3 test_dll_host.py' 2>&1)
           else
             PYTHON_OUTPUT=$(run_ffi python test_dll_host.py 2>&1)
           fi
