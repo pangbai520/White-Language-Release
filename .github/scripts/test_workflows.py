@@ -32,13 +32,20 @@ checkpoint = load("compiler-checkpoint")
 
 
 class LinuxX86Toolchain(unittest.TestCase):
-    def test_i386_package_downloads_use_the_runner_network(self):
+    def test_i386_package_downloads_use_the_address_resolved_by_the_runner(self):
         workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
-        commands = [line for line in workflow.splitlines() if 'docker run --rm --platform linux/386' in line]
-        setup = next(line for line in commands if 'PYTHON_OUTPUT=' not in line)
-        ffi = next(line for line in commands if 'PYTHON_OUTPUT=' in line)
-        self.assertIn('--network host', setup)
-        self.assertIn('--network host', ffi)
+        targets = json.loads(re.search(r"all_targets='([^']+)'", workflow)[1])
+        runners = {target['os_name']: target['runner'] for target in targets}
+        self.assertEqual(runners['linux-x86'], 'ubuntu-24.04')
+        self.assertEqual(runners['linux-x64'], 'ubuntu-latest')
+        commands = [line for line in workflow.replace('\\\n', '').splitlines()
+                    if 'docker run --rm --platform linux/386' in line]
+        self.assertEqual(len(commands), 2)
+        for command in commands:
+            self.assertIn('--network host --add-host', ' '.join(command.split()))
+            self.assertIn('--add-host "deb.debian.org:$DEBIAN_IPV4"', command)
+        self.assertIn('getent ahostsv4 deb.debian.org', workflow)
+        self.assertIn('echo "DEBIAN_IPV4=$DEBIAN_IPV4" >> "$GITHUB_ENV"', workflow)
 
     def test_i386_bundle_replaces_seed_tools_only_at_final_check(self):
         workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')

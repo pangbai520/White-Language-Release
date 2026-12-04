@@ -73,7 +73,7 @@ jobs:
           REQUESTED_PLATFORM: ${{ inputs.platform }}
           REQUESTED_SOURCE: ${{ inputs.source_commit }}
         run: |
-          all_targets='[{"os_name":"windows-x64","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x64-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-x86_64.zip","archive_name":"llvm.zip","target_arch":"x86_64","package_arch":"x64","windows_target_dir":"x86_64-w64-mingw32"},{"os_name":"windows-x32","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x32-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-i686.zip","archive_name":"llvm.zip","target_arch":"i686","package_arch":"x32","windows_target_dir":"i686-w64-mingw32"},{"os_name":"macos-arm64","runner":"macos-15","artifact":"whitelang-macos-arm64.tar.gz","llvm_repo":"llvm/llvm-project","llvm_tag":"llvmorg-22.1.8","asset_keyword":"macOS-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"},{"os_name":"macos-x64","runner":"macos-15-intel","artifact":"whitelang-macos-x64.tar.gz","archive_name":"llvm.tar.xz","target_arch":"x86_64","reuse_toolchain":true},{"os_name":"linux-x64","runner":"ubuntu-latest","artifact":"whitelang-linux-x64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-X64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"x86_64"},{"os_name":"linux-x86","runner":"ubuntu-latest","artifact":"whitelang-linux-x86.tar.gz","archive_name":"llvm.tar.xz","target_arch":"i686","reuse_toolchain":true},{"os_name":"linux-arm64","runner":"ubuntu-24.04-arm","artifact":"whitelang-linux-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"}]'
+          all_targets='[{"os_name":"windows-x64","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x64-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-x86_64.zip","archive_name":"llvm.zip","target_arch":"x86_64","package_arch":"x64","windows_target_dir":"x86_64-w64-mingw32"},{"os_name":"windows-x32","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x32-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-i686.zip","archive_name":"llvm.zip","target_arch":"i686","package_arch":"x32","windows_target_dir":"i686-w64-mingw32"},{"os_name":"macos-arm64","runner":"macos-15","artifact":"whitelang-macos-arm64.tar.gz","llvm_repo":"llvm/llvm-project","llvm_tag":"llvmorg-22.1.8","asset_keyword":"macOS-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"},{"os_name":"macos-x64","runner":"macos-15-intel","artifact":"whitelang-macos-x64.tar.gz","archive_name":"llvm.tar.xz","target_arch":"x86_64","reuse_toolchain":true},{"os_name":"linux-x64","runner":"ubuntu-latest","artifact":"whitelang-linux-x64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-X64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"x86_64"},{"os_name":"linux-x86","runner":"ubuntu-24.04","artifact":"whitelang-linux-x86.tar.gz","archive_name":"llvm.tar.xz","target_arch":"i686","reuse_toolchain":true},{"os_name":"linux-arm64","runner":"ubuntu-24.04-arm","artifact":"whitelang-linux-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"}]'
 
           source_ref=""
           if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
@@ -356,9 +356,15 @@ jobs:
         if: matrix.os_name == 'linux-x86'
         shell: bash
         run: |
+          # Resolve on the native runner, DNS in the i386 container can fail even on the host network.
+          if ! DEBIAN_IPV4=$(getent ahostsv4 deb.debian.org | awk 'NR == 1 {print $1}') || [ -z "$DEBIAN_IPV4" ]; then
+            echo "::error::The Linux x86 runner could not resolve deb.debian.org."
+            exit 1
+          fi
+          echo "DEBIAN_IPV4=$DEBIAN_IPV4" >> "$GITHUB_ENV"
           mkdir .linux-x86-llvm
-          # Debian package downloads need the runner's DNS, the Docker bridge failed to resolve it.
           docker run --rm --platform linux/386 --network host \
+            --add-host "deb.debian.org:$DEBIAN_IPV4" \
             --mount "type=bind,src=$PWD/.github/scripts/setup-linux-x86-clang.sh,dst=/setup.sh,readonly" \
             --mount "type=bind,src=$PWD/.linux-x86-llvm,dst=/out" \
             i386/debian:bookworm-slim /bin/sh /setup.sh /out
@@ -1504,7 +1510,7 @@ jobs:
           grep -Fq "PASS:" <<< "$C_OUTPUT"
 
           if [ "${{ matrix.os_name }}" == "linux-x86" ]; then
-            PYTHON_OUTPUT=$(docker run --rm --platform linux/386 --network host -v "$PWD:/ffi" -w /ffi i386/debian:bookworm-slim sh -c 'timeout 300s sh -c "apt-get update >/dev/null && apt-get install -y --no-install-recommends python3 >/dev/null" && LD_LIBRARY_PATH=/ffi timeout 90s python3 test_dll_host.py' 2>&1)
+            PYTHON_OUTPUT=$(docker run --rm --platform linux/386 --network host --add-host "deb.debian.org:$DEBIAN_IPV4" -v "$PWD:/ffi" -w /ffi i386/debian:bookworm-slim sh -c 'timeout 300s sh -c "apt-get update >/dev/null && apt-get install -y --no-install-recommends python3 >/dev/null" && LD_LIBRARY_PATH=/ffi timeout 90s python3 test_dll_host.py' 2>&1)
           else
             PYTHON_OUTPUT=$(run_ffi python test_dll_host.py 2>&1)
           fi
