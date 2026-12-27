@@ -168,6 +168,7 @@ jobs:
           python .github/scripts/test_workflows.py -v
           python .github/scripts/test_bootstrap_resume.py -v
           python .github/scripts/test_bootstrap_routes.py -v
+          python .github/scripts/test_macos_package.py -v
 
       - name: Select a compatible published bootstrap
         if: steps.config.outputs.release_tag != ''
@@ -1605,6 +1606,33 @@ jobs:
           if [ -f "whitelang-${{ matrix.os_name }}.tar.gz" ]; then
             mv "whitelang-${{ matrix.os_name }}.tar.gz" "whitelang-${{ matrix.os_name }}-${VERSION}.tar.gz"
           fi
+
+      - name: "[macOS ARM64] Validate White linking from the final archive"
+        if: matrix.os_name == 'macos-arm64'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          if [ "$OPERATION" = repair ] && [ ! -f source_repo/src/linker/macho/driver.wl ]; then
+            echo "::notice::This repair predates the macOS ARM64 White linker."
+            exit 0
+          fi
+          mkdir -p machine-validation
+          python -B -u .github/scripts/validate-macos-package.py \
+            --archive "Output/whitelang-macos-arm64-${VERSION_NO_V}.tar.gz" \
+            --source source_repo --commit "$TARGET_COMMIT" --version "$VERSION_NO_V" \
+            2>&1 | tee machine-validation/macos-package.log
+
+      - name: Store macOS ARM64 package validation log
+        if: always() && matrix.os_name == 'macos-arm64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: machine-validation-${{ matrix.os_name }}
+          path: machine-validation/macos-package.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Store release assets
         uses: actions/upload-artifact@v4
