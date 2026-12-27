@@ -61,15 +61,19 @@ def load_route(repo, target, path):
     seed = route.get("seed", "")
     steps = route.get("steps", [])
     mode = route.get("mode")
-    if mode not in (None, "direct", "bridge"):
+    if mode not in (None, "direct", "bridge", "linear"):
         raise ValueError("Unknown bootstrap route mode.")
-    if route.get("mode") == "direct":
+    if mode in ("direct", "linear"):
         release = route.get("release", "")
-        if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{40}", seed) or steps or not isinstance(release, str) or not VERSION.fullmatch(release):
-            raise ValueError("A direct bootstrap requires an exact release and full seed commit, without intermediate steps.")
+        if (not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{40}", seed)
+                or steps or not isinstance(release, str) or not VERSION.fullmatch(release)):
+            raise ValueError(f"A {mode} bootstrap requires an exact release and full seed commit, without explicit steps.")
         seed = commit(repo, seed)
-        if seed == target or commit(repo, release) != seed:
+        if seed == target or commit(repo, "refs/tags/" + release) != seed:
             raise ValueError("The pinned bootstrap release does not match the seed source.")
+        if mode == "linear":
+            # Pin a prerelease without bypassing any compiler generation.
+            return dict(seed=seed, release=release, target=target, commits=ordered_commits(repo, seed, target))
         return dict(seed=seed, release=release, target=target, commits=[target])
     if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{40}", seed) or not isinstance(steps, list) or not steps or not all(
             isinstance(step, str) and re.fullmatch(r"[0-9a-f]{40}", step) for step in steps):

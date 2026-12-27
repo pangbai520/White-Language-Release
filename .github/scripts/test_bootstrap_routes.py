@@ -13,6 +13,46 @@ resume = helpers.load('bootstrap-resume')
 
 
 class Routes(helpers.History):
+    def test_linear_prerelease_replays_every_generation_and_resumes_only_after_seed(self):
+        tag = 'v0.3.8-alpha2'
+        seed = self.change('src/wlc.wl', 'published seed')
+        self.git('tag', tag)
+        first = self.change('src/wlc.wl', 'compiler change')
+        self.change('README.md', 'documentation')
+        final = self.change('std/new.wl', 'library change')
+        path = self.repo / 'routes.json'
+        path.write_text(json.dumps({final: dict(mode='linear', seed=seed, release=tag)}))
+        route = plan.load_route(self.repo, final, path)
+        alpha = self.release(tag)
+        alpha['prerelease'] = True
+        stable = self.release('v0.3.6')
+        self.assertEqual(plan.choose_seed(self.repo, final, [stable, alpha], ['linux-x64'], route),
+                         (tag, seed, final))
+        self.assertEqual(plan.ordered_commits(self.repo, seed, final, route), [first, final])
+        with self.assertRaisesRegex(ValueError, 'No fallback'):
+            plan.choose_seed(self.repo, final, [stable, alpha], ['macos-arm64'], route)
+        with self.assertRaisesRegex(ValueError, 'No fallback'):
+            plan.choose_seed(self.repo, final, [stable], ['linux-x64'], route)
+
+        assets = [dict(name='linux-x64-0.3.8-alpha2-snapshot-' + oid[:7] + '.tar.gz')
+                  for oid in (self.base, seed, first)]
+        releases = [dict(tag_name=tag + '-snapshots', assets=assets[:2])]
+        self.assertIsNone(resume.select_snapshot(self.repo, final, tag, 'linux-x64', releases, route))
+        releases[0]['assets'] = assets
+        selected = resume.select_snapshot(self.repo, final, tag, 'linux-x64', releases, route)
+        self.assertEqual(selected['commit'], first)
+        self.assertEqual(selected['commits'], [final])
+
+    def test_linear_route_rejects_wrong_tag_non_ancestor_and_divergent_source(self):
+        code, endpoint, side, final, path = self.route_fixture()
+        self.git('tag', 'v0.3.8-alpha2', side)
+        for leaf, seed, tag, message in ((endpoint, side, 'v0.3.8-alpha2', 'ancestor'),
+                                         (final, self.base, 'v0.3.8-alpha2', 'does not match'),
+                                         (final, self.base, 'v0.3.6', 'diverge')):
+            path.write_text(json.dumps({leaf: dict(mode='linear', seed=seed, release=tag)}))
+            with self.assertRaisesRegex(ValueError, message):
+                plan.load_route(self.repo, leaf, path)
+
     def bridge_fixture(self):
         code, endpoint, seed, final, path = self.route_fixture()
         self.git('tag', 'v0.3.8-alpha1', seed)
