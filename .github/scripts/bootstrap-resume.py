@@ -56,6 +56,9 @@ def select_snapshot(source, target, tag, platform, releases, route=None):
             if base == target or not plan.ancestor(source, base, target):
                 continue
             if route is not None:
+                # A snapshot of the published seed itself cannot replace its release package.
+                if base == route["seed"] and route.get("release") == tag:
+                    continue
                 try:
                     plan.ordered_commits(source, base, target, route)
                 except ValueError:
@@ -150,18 +153,19 @@ def check_snapshot(package, source, expected):
             raise ValueError('Snapshot manifest does not match its source, platform or tag')
         if checkpoint.files(package) != metadata.get('files'):
             raise ValueError('Snapshot files do not match their recorded SHA-256 values')
-    else:
-        # Older snapshots have no manifest. Resolve their short SHA uniquely and
-        # compare the bundled library with that Git tree before running anything.
-        names = plan.git(source, 'ls-tree', '-r', '--name-only', expected['commit'], '--', 'std').stdout.splitlines()
-        actual = {path.relative_to(package).as_posix() for path in (package / 'std').rglob('*') if path.is_file()}
-        if set(names) != actual:
-            raise ValueError('Legacy snapshot standard library does not match the source tree')
-        for name in names:
-            original = subprocess.run(['git', 'show', expected['commit'] + ':' + name], cwd=source, capture_output=True, check=True).stdout
-            bundled = (package / name).read_bytes()
-            if bundled.replace(b'\r\n', b'\n') != original.replace(b'\r\n', b'\n'):
-                raise ValueError('Legacy snapshot library differs from its source: ' + name)
+
+    # A self-consistent manifest can still describe a stale library. Compare
+    # both formats with the selected ancestor, never the checked-out target.
+    commit = expected['commit']
+    names = plan.git(source, 'ls-tree', '-rz', '--name-only', commit, '--', 'std').stdout.split('\0')[:-1]
+    actual = {path.relative_to(package).as_posix() for path in (package / 'std').rglob('*') if path.is_file()}
+    if not names or set(names) != actual:
+        raise ValueError('Snapshot standard library does not match the source tree')
+    for name in names:
+        original = subprocess.run(['git', 'show', commit + ':' + name], cwd=source, capture_output=True, check=True).stdout
+        bundled = (package / name).read_bytes()
+        if bundled.replace(b'\r\n', b'\n') != original.replace(b'\r\n', b'\n'):
+            raise ValueError('Snapshot library differs from its source: ' + name)
     check_binary(package, expected['platform'])
 
 

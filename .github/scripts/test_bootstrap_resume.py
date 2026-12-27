@@ -214,6 +214,42 @@ class RepairSeeds(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'does not match the source tree'):
             resume.check_snapshot(package, self.source, self.identity())
 
+    def test_valid_hashes_do_not_authorize_a_different_library(self):
+        package = self.package()
+        library = package / 'std/prelude.wl'
+        library.write_bytes(b'const value: Int = 2;\n')
+        # Even a matching working copy must not override the pinned Git tree.
+        (self.source / 'std/prelude.wl').write_bytes(library.read_bytes())
+        resume.write_manifest(package, self.identity())
+        with self.assertRaisesRegex(ValueError, 'differs from its source: std/prelude.wl'):
+            resume.check_snapshot(package, self.source, self.identity())
+
+    def test_manifest_cannot_add_or_omit_library_files(self):
+        package = self.package()
+        (package / 'std/extra.wl').write_bytes(b'extra')
+        resume.write_manifest(package, self.identity())
+        with self.assertRaisesRegex(ValueError, 'does not match the source tree'):
+            resume.check_snapshot(package, self.source, self.identity())
+        (self.source / 'std/extra.wl').write_bytes(b'extra')
+        commit = self.change('additional library file')
+        identity = dict(self.identity(), commit=commit)
+        (package / 'std/prelude.wl').unlink()
+        resume.write_manifest(package, identity)
+        with self.assertRaisesRegex(ValueError, 'does not match the source tree'):
+            resume.check_snapshot(package, self.source, identity)
+
+    def test_both_formats_accept_only_line_ending_differences(self):
+        package = self.package()
+        library = package / 'std/prelude.wl'
+        original = (self.source / 'std/prelude.wl').read_bytes()
+        library.write_bytes(original.replace(b'\r\n', b'\n') if b'\r\n' in original else original.replace(b'\n', b'\r\n'))
+        resume.check_snapshot(package, self.source, self.identity())
+        resume.write_manifest(package, self.identity())
+        resume.check_snapshot(package, self.source, self.identity())
+        library.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, 'SHA-256'):
+            resume.check_snapshot(package, self.source, self.identity())
+
     def test_a_modified_manifest_binary_cannot_be_restored(self):
         package = self.package()
         resume.write_manifest(package, self.identity())
