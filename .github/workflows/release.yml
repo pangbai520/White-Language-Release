@@ -25,7 +25,7 @@ on:
         type: string
         required: false
       source_run_id:
-        description: Failed run to recover artifacts from (single-platform repairs only, optional)
+        description: Release tag run or main repair to recover (single-platform repairs only)
         type: string
         required: false
       platform:
@@ -72,9 +72,14 @@ jobs:
           REQUESTED_TAG: ${{ inputs.release_tag }}
           REQUESTED_PLATFORM: ${{ inputs.platform }}
           REQUESTED_SOURCE: ${{ inputs.source_commit }}
+          REQUESTED_RUN_ID: ${{ inputs.source_run_id }}
         run: |
           all_targets='[{"os_name":"windows-x64","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x64-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-x86_64.zip","archive_name":"llvm.zip","target_arch":"x86_64","package_arch":"x64","windows_target_dir":"x86_64-w64-mingw32"},{"os_name":"windows-x32","runner":"windows-latest","artifact":"WhiteLanguage-Windows-x32-Setup.exe","llvm_repo":"mstorsjo/llvm-mingw","asset_keyword":"ucrt-i686.zip","archive_name":"llvm.zip","target_arch":"i686","package_arch":"x32","windows_target_dir":"i686-w64-mingw32"},{"os_name":"macos-arm64","runner":"macos-15","artifact":"whitelang-macos-arm64.tar.gz","llvm_repo":"llvm/llvm-project","llvm_tag":"llvmorg-22.1.8","asset_keyword":"macOS-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"},{"os_name":"macos-x64","runner":"macos-15-intel","artifact":"whitelang-macos-x64.tar.gz","archive_name":"llvm.tar.xz","target_arch":"x86_64","reuse_toolchain":true},{"os_name":"linux-x64","runner":"ubuntu-latest","artifact":"whitelang-linux-x64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-X64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"x86_64"},{"os_name":"linux-x86","runner":"ubuntu-24.04","artifact":"whitelang-linux-x86.tar.gz","archive_name":"llvm.tar.xz","target_arch":"i686","reuse_toolchain":true},{"os_name":"linux-arm64","runner":"ubuntu-24.04-arm","artifact":"whitelang-linux-arm64.tar.gz","llvm_repo":"llvm/llvm-project","asset_keyword":"Linux-ARM64.tar.xz","archive_name":"llvm.tar.xz","target_arch":"aarch64"}]'
 
+          if [ -n "$REQUESTED_RUN_ID" ] && { [ "$REQUESTED_OPERATION" != repair ] || [ "$REQUESTED_PLATFORM" = all ] || ! [[ "$REQUESTED_RUN_ID" =~ ^[1-9][0-9]*$ ]]; }; then
+            echo "::error::source_run_id must be a positive run ID for a single-platform repair."
+            exit 1
+          fi
           source_ref=""
           if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
             release_tag="$GITHUB_REF_NAME"
@@ -169,6 +174,7 @@ jobs:
           python .github/scripts/test_bootstrap_resume.py -v
           python .github/scripts/test_bootstrap_routes.py -v
           python .github/scripts/test_macos_package.py -v
+          python .github/scripts/test_release_assets.py -v
 
       - name: Select a compatible published bootstrap
         if: steps.config.outputs.release_tag != ''
@@ -1634,11 +1640,19 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Record verified platform assets
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.os_name }}
+          OPERATION: ${{ inputs.operation || github.event_name }}
+        run: python .github/scripts/release-assets.py record
+
       - name: Store release assets
         uses: actions/upload-artifact@v4
         with:
           name: assets-${{ matrix.os_name }}
           path: Output/
+          if-no-files-found: error
           retention-days: 7
 
       - name: Store bootstrap snapshots
@@ -1884,11 +1898,19 @@ jobs:
           rm -f "$ARM_ENV/build.json"
           tar -czf "$GITHUB_WORKSPACE/Output/whitelang-linux-armv7-$VERSION_NO_V.tar.gz" -C "$ARM_ENV" .
 
+      - name: Record verified ARMv7 assets
+        shell: bash
+        env:
+          PLATFORM: linux-armv7
+          OPERATION: ${{ inputs.operation || github.event_name }}
+        run: python .github/scripts/release-assets.py record
+
       - name: Store ARMv7 release asset
         uses: actions/upload-artifact@v4
         with:
           name: assets-linux-armv7
           path: Output/
+          if-no-files-found: error
           retention-days: 7
 
       - name: Store ARMv7 bootstrap snapshots
@@ -1905,8 +1927,18 @@ jobs:
   publish-release:
     name: Stage and publish release assets
     needs: [prepare-release, build-and-package, build-linux-armv7]
-    if: always() && needs.prepare-release.outputs.publish == 'true'
+    if: always() && needs.prepare-release.outputs.publish == 'true' && needs.prepare-release.result == 'success'
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-${{ needs.prepare-release.outputs.release_tag }}
+      cancel-in-progress: false
+    env:
+      TARGET_REF: ${{ needs.prepare-release.outputs.release_tag }}
+      TARGET_COMMIT: ${{ needs.prepare-release.outputs.target_commit }}
+      PLATFORM: ${{ needs.prepare-release.outputs.platform }}
+      OPERATION: ${{ inputs.operation || github.event_name }}
+      PRERELEASE: ${{ needs.prepare-release.outputs.prerelease }}
+      REQUESTED_RUN_ID: ${{ inputs.source_run_id }}
     outputs:
       complete: ${{ steps.verify.outputs.complete }}
     steps:
@@ -1922,105 +1954,57 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REQUESTED_RUN_ID: ${{ inputs.source_run_id }}
-          TARGET_REF: ${{ needs.prepare-release.outputs.release_tag }}
-        run: |
-          if [ -n "$REQUESTED_RUN_ID" ]; then
-            if ! printf '%s\n' "$REQUESTED_RUN_ID" | grep -Eq '^[0-9]+$'; then
-              echo "::error::source_run_id must be a numeric workflow run ID."
-              exit 1
-            fi
-            RUN_ID="$REQUESTED_RUN_ID"
-          else
-            TARGET_SHA=$(gh api "repos/${{ github.repository }}/commits/$TARGET_REF" --jq '.sha')
-            RUN_ID=$(gh run list -R ${{ github.repository }} --workflow "${{ github.workflow }}" --commit "$TARGET_SHA" --limit 20 --json databaseId --jq '.[0].databaseId')
-          fi
-
-          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
-            echo "No earlier release run was found for $TARGET_REF."
-            exit 0
-          fi
-          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+        run: python .github/scripts/release-assets.py locate
 
       - name: Recover assets from the previous run
         if: steps.source-run.outputs.run_id != ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_ID: ${{ steps.source-run.outputs.run_id }}
-        run: |
-          mkdir -p recovered_assets all_assets
-          echo "Recovering successful assets from workflow run $RUN_ID..."
-          if ! gh run download "$RUN_ID" -R ${{ github.repository }} --pattern 'assets-*' --dir recovered_assets; then
-            echo "No unexpired release artifacts were available in run $RUN_ID."
-            exit 0
-          fi
-          find recovered_assets -type f -exec cp -f {} all_assets/ \;
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ steps.source-run.outputs.run_id }}
+          path: recovered_assets
+          pattern: assets-*
+          merge-multiple: false
 
       - name: Download assets built in this run
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           path: current_assets
           pattern: assets-*
-          merge-multiple: true
+          merge-multiple: false
 
-      - name: Merge current release assets
+      - name: Stage successful release assets
+        id: stage
         shell: bash
-        run: |
-          mkdir -p all_assets
-          if [ -d current_assets ]; then
-            find current_assets -maxdepth 1 -type f -exec cp -f {} all_assets/ \;
-          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_RUN_ID: ${{ steps.source-run.outputs.run_id }}
+          SOURCE_OPERATION: ${{ steps.source-run.outputs.operation }}
+        run: python .github/scripts/release-assets.py stage
 
       - name: Recover snapshots from the previous run
         if: steps.source-run.outputs.run_id != ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_ID: ${{ steps.source-run.outputs.run_id }}
-        run: |
-          mkdir -p recovered_snapshots all_snapshots
-          if ! gh run download "$RUN_ID" -R ${{ github.repository }} --pattern 'snapshots-*' --dir recovered_snapshots; then exit 0; fi
-          find recovered_snapshots -type f -exec cp -f {} all_snapshots/ \;
-
-      - name: Download snapshots built in this run
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
-          path: current_snapshots
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ steps.source-run.outputs.run_id }}
+          path: all_snapshots
           pattern: snapshots-*
           merge-multiple: true
 
-      - name: Stage successful release assets
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_REF: ${{ needs.prepare-release.outputs.release_tag }}
-          PRERELEASE: ${{ needs.prepare-release.outputs.prerelease }}
-        run: |
-          shopt -s nullglob
-          assets=(all_assets/*)
-          if [ ${#assets[@]} -eq 0 ]; then
-            echo "::warning::No successful release assets were produced or recovered."
-            exit 0
-          fi
-
-          if ! gh release view "$TARGET_REF" -R ${{ github.repository }} >/dev/null 2>&1; then
-            gh release create "$TARGET_REF" -R ${{ github.repository }} --draft --prerelease="$PRERELEASE" --latest=false --title "White Language ${TARGET_REF#v}"
-          fi
-          gh release upload "$TARGET_REF" -R ${{ github.repository }} "${assets[@]}" --clobber
+      - name: Download snapshots built in this run
+        uses: actions/download-artifact@v4
+        with:
+          path: all_snapshots
+          pattern: snapshots-*
+          merge-multiple: true
 
       - name: Stage bootstrap snapshots
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_REF: ${{ needs.prepare-release.outputs.release_tag }}
         run: |
           mkdir -p all_snapshots
-          if [ -d current_snapshots ]; then
-            find current_snapshots -maxdepth 1 -type f -exec cp -f {} all_snapshots/ \;
-          fi
           python .github/scripts/bootstrap-resume.py stage --directory all_snapshots \
             --repository "$GITHUB_REPOSITORY" --tag "$TARGET_REF" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
@@ -2030,51 +2014,31 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_REF: ${{ needs.prepare-release.outputs.release_tag }}
-          VERSION_NO_V: ${{ needs.prepare-release.outputs.version }}
-          PRERELEASE: ${{ needs.prepare-release.outputs.prerelease }}
           NATIVE_RESULT: ${{ needs.build-and-package.result }}
           ARMV7_RESULT: ${{ needs.build-linux-armv7.result }}
           BUILD_ARMV7: ${{ needs.prepare-release.outputs.build_armv7 }}
+          RELEASE_ID: ${{ steps.stage.outputs.release_id }}
+          FRESH: ${{ steps.stage.outputs.fresh }}
+          MISSING: ${{ steps.stage.outputs.missing }}
         run: |
+          set -euo pipefail
           echo "complete=false" >> "$GITHUB_OUTPUT"
           if [ "$NATIVE_RESULT" != success ] || { [ "$BUILD_ARMV7" = true ] && [ "$ARMV7_RESULT" != success ]; }; then
             echo "::error::Assets were staged, but this build has failed or cancelled validation. Repair the failed platform before publishing."
             exit 1
           fi
-          if ! gh release view "$TARGET_REF" -R ${{ github.repository }} >/dev/null 2>&1; then
-            echo "::error::The release has no staged assets. Repair a failed platform and run again."
+          if [ "$FRESH" != true ]; then
+            echo "::error::The requested build did not supply every required asset."
             exit 1
           fi
-
-          gh release view "$TARGET_REF" -R ${{ github.repository }} --json assets --jq '.assets[].name' > release-assets.txt
-          expected=(
-            "WhiteLanguage-Windows-x64-Setup-${VERSION_NO_V}.exe"
-            "WhiteLanguage-Windows-x64-Portable-${VERSION_NO_V}.zip"
-            "WhiteLanguage-Windows-x32-Setup-${VERSION_NO_V}.exe"
-            "WhiteLanguage-Windows-x32-Portable-${VERSION_NO_V}.zip"
-            "whitelang-macos-arm64-${VERSION_NO_V}.tar.gz"
-            "whitelang-macos-x64-${VERSION_NO_V}.tar.gz"
-            "whitelang-linux-x64-${VERSION_NO_V}.tar.gz"
-            "whitelang-linux-x86-${VERSION_NO_V}.tar.gz"
-            "whitelang-linux-arm64-${VERSION_NO_V}.tar.gz"
-            "whitelang-linux-armv7-${VERSION_NO_V}.tar.gz"
-          )
-
-          missing=0
-          for asset in "${expected[@]}"; do
-            if ! grep -Fxq "$asset" release-assets.txt; then
-              echo "::notice::Missing release asset: $asset"
-              missing=$((missing + 1))
-            fi
-          done
-          if [ "$missing" -ne 0 ]; then
+          missing="$MISSING"
+          if [ "$missing" != 0 ]; then
             echo "::error::The draft has $missing missing asset(s). Repair only those platforms and run again."
             exit 1
           fi
-
+          python .github/scripts/release-assets.py finalize
           if [ "$PRERELEASE" = true ]; then latest=false; else latest=true; fi
-          gh release edit "$TARGET_REF" -R ${{ github.repository }} --draft=false --prerelease="$PRERELEASE" --latest="$latest"
+          gh release edit "$TARGET_REF" -R "$GITHUB_REPOSITORY" --draft=false --prerelease="$PRERELEASE" --latest="$latest"
           echo "complete=true" >> "$GITHUB_OUTPUT"
 
   promote-to-r2:
@@ -2091,33 +2055,27 @@ jobs:
           mkdir -p all_assets
           gh release download "${{ needs.prepare-release.outputs.release_tag }}" -R ${{ github.repository }} --dir all_assets
 
-      - name: Sync to R2 Selective (Dots Logic)
+      - name: Sync release assets to R2
         shell: bash
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
           PRERELEASE: ${{ needs.prepare-release.outputs.prerelease }}
         run: |
-          TAG="${{ needs.prepare-release.outputs.release_tag }}"
-          DOT_COUNT=$(echo $TAG | tr -cd '.' | wc -c)
-
-          if [ "$PRERELEASE" = true ]; then
-            aws s3 sync all_assets/ "s3://${{ secrets.R2_BUCKET_NAME }}/preview/${TAG}/" \
-              --exclude "*Portable*" \
-              --delete \
-              --endpoint-url "${{ secrets.R2_ENDPOINT }}"
-          elif [ "$DOT_COUNT" -eq 1 ]; then
-            aws s3 sync all_assets/ s3://${{ secrets.R2_BUCKET_NAME }}/${TAG}/ \
-              --exclude "*Portable*" \
-              --delete \
-              --endpoint-url ${{ secrets.R2_ENDPOINT }}
-
-            aws s3 sync all_assets/ s3://${{ secrets.R2_BUCKET_NAME }}/latest/ \
-              --exclude "*Portable*" \
-              --delete \
-              --endpoint-url ${{ secrets.R2_ENDPOINT }}
-          fi
+          set -euo pipefail
+          case "$PRERELEASE" in
+            true)  destinations=("preview/$TAG") ;;
+            false) destinations=("$TAG" latest) ;;
+            *) echo "::error::Missing or invalid prerelease classification."; exit 1 ;;
+          esac
+          for destination in "${destinations[@]}"; do
+            aws s3 sync all_assets/ "s3://$R2_BUCKET/$destination/" \
+              --exclude "*Portable*" --delete --endpoint-url "$R2_ENDPOINT"
+          done
 
   sync-latest-to-r2:
     name: Sync Latest Release to Cloudflare R2
