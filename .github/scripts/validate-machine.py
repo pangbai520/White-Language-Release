@@ -85,7 +85,10 @@ class Validation:
         else:
             machine = 183 if platform.machine().lower() in ("arm64", "aarch64") else 62
             assert len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", data, 18)[0] == machine
-        self.required([self.compiler, source, "--backend=machine", *self.linker_flags, level, "-o", program])
+        trace = self.required([self.compiler, source, "--backend=machine", *self.linker_flags,
+                               level, "--verbose", "-o", program])
+        if self.linker_flags:
+            assert "Lowered source through the machine backend" in trace and "Program: " not in trace, trace
         assert "PASS:" in self.required([program], 30)
         self.required([self.compiler, source, "--backend=machine", level, "--emit-wir", "-o", ir])
         assert "func @" in ir.read_text(encoding="utf-8")

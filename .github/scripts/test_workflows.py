@@ -684,7 +684,7 @@ class Diagnostics(unittest.TestCase):
 
 
 class MachineSmoke(unittest.TestCase):
-    def smoke(self, arch, elf_machine, linker):
+    def smoke(self, arch, elf_machine, linker, trace=""):
         with tempfile.TemporaryDirectory(prefix="white-ci-machine-") as temporary:
             root = Path(temporary)
             validation = machine.Validation(SimpleNamespace(source=root, wlc=root / "wlc",
@@ -704,6 +704,9 @@ class MachineSmoke(unittest.TestCase):
                     return 0, ""
                 if "-S" in args:
                     return 1, "does not support -S"
+                if "--linker=white" in args:
+                    self.assertIn("--verbose", args)
+                    return 0, "Lowered source through the machine backend\n" + trace
                 return 0, "PASS:"
 
             with patch.object(machine.os, "name", "posix"), patch.object(machine.platform, "machine", return_value=arch):
@@ -725,45 +728,53 @@ class MachineSmoke(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.smoke("x86_64", 183, None)
 
-    def test_release_step_uses_white_on_arm64_without_skipping_tag_pushes(self):
+    def test_white_smoke_rejects_external_linker(self):
+        self.assertEqual(len(self.smoke("x86_64", 62, "white")), 1)
+        with self.assertRaisesRegex(AssertionError, "Program: clang"):
+            self.smoke("x86_64", 62, "white", "Program: clang")
+
+    def test_release_step_validates_both_x64_linkers_and_white_on_arm64(self):
         bash = bash_program()
         if not bash:
             self.skipTest("Bash is required to run the workflow step")
         workflow = (SCRIPTS.parent / "workflows/release.yml").read_text(encoding="utf-8")
         step = workflow.split("- name: Validate experimental machine backend\n", 1)[1]
         step, logs = step.split("- name: Store machine validation logs\n", 1)
-        self.assertIn("matrix.os_name == 'linux-arm64'", step.split("run: |", 1)[0])
-        self.assertIn("matrix.os_name == 'linux-arm64'", logs.split("uses:", 1)[0])
+        for target in ("windows-x64", "linux-x64", "linux-arm64"):
+            self.assertIn(f"matrix.os_name == '{target}'", step.split("run: |", 1)[0])
+            self.assertIn(f"matrix.os_name == '{target}'", logs.split("uses:", 1)[0])
+        self.assertIn("machine-validation/*/*.json", logs)
         script = textwrap.dedent(step.split("run: |\n", 1)[1])
-        script = 'python() { printf "%s\\n" "$@"; }\n' + script
+        script = 'python() { echo "$*"; }\n' + script
 
         with tempfile.TemporaryDirectory(prefix="white-ci-machine-step-") as temporary:
             root = Path(temporary)
             legacy = root / "source_repo/src/compiler/machine/pipeline.wl"
             legacy.parent.mkdir(parents=True)
             legacy.touch()
-            supported = root / "source_repo/src/linker/elf/aarch64_startup.wl"
-            supported.parent.mkdir(parents=True)
-            for target, event, has_arm64, linker in (
-                ("linux-arm64", "workflow_dispatch", False, None),
-                ("linux-arm64", "workflow_dispatch", True, "white"),
-                ("linux-arm64", "push", False, "white"),
-                ("linux-x64", "push", False, ""),
-                ("windows-x64", "push", False, ""),
-            ):
-                with self.subTest(target=target, event=event, has_arm64=has_arm64):
-                    if has_arm64:
-                        supported.touch()
-                    else:
-                        supported.unlink(missing_ok=True)
-                    result = subprocess.run([bash, "-s"], input=script, cwd=root, text=True,
-                        env=dict(os.environ, MACHINE_PLATFORM=target, GITHUB_EVENT_NAME=event),
-                        capture_output=True, check=True)
-                    if linker is None:
-                        self.assertIn("predates the AArch64 White linker", result.stdout)
-                    else:
-                        self.assertIn("--levels\nO0\nO2\nOz\n", result.stdout)
-                        self.assertEqual("--linker\nwhite\n" in result.stdout, linker == "white")
+            drivers = {"linux-arm64": "elf/aarch64_startup.wl",
+                       "linux-x64": "elf/driver.wl", "windows-x64": "driver.wl"}
+            for target, path in drivers.items():
+                driver = root / "source_repo/src/linker" / path
+                driver.parent.mkdir(parents=True, exist_ok=True)
+                for operation, available in (("validate", False), ("", False), ("repair", False),
+                                             ("repair", True), ("validate", True)):
+                    with self.subTest(target=target, operation=operation, available=available):
+                        if available:
+                            driver.touch()
+                        else:
+                            driver.unlink(missing_ok=True)
+                        result = subprocess.run([bash, "-s"], input=script, cwd=root, text=True,
+                            env=dict(os.environ, MACHINE_PLATFORM=target, OPERATION=operation),
+                            capture_output=True, check=True)
+                        calls = [line.split("--artifacts ")[1] for line in result.stdout.splitlines()
+                                 if "--artifacts " in line]
+                        expected = []
+                        if target != "linux-arm64":
+                            expected.append("machine-validation/clang --levels O0 O2 Oz")
+                        if operation != "repair" or available:
+                            expected.append("machine-validation/white --levels O0 O2 Oz --linker white")
+                        self.assertEqual(calls, expected)
 
 
 class CompilerCheckpoint(unittest.TestCase):
