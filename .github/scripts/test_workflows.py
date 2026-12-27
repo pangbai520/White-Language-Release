@@ -287,6 +287,74 @@ class LLVMAssets(unittest.TestCase):
                         self.assertEqual(output.read_text().strip(), 'url=https://example.invalid/LLVM.tar.xz')
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux package symlinks require Linux")
+class LinuxLLDBBindings(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="white llvm ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.lib = self.root / "release_pkg/tools/llvm/lib"
+        self.lib.mkdir(parents=True)
+        self.library = self.lib / "liblldb.so"
+        (self.lib / "liblldb.so.23").touch()
+        self.library.symlink_to("liblldb.so.23")
+        self.binding = self.lib / "_lldb.cpython-314-x86_64-linux-gnu.so"
+
+    def trim(self, platform="linux-x64", *, fails=False):
+        workflow = (SCRIPTS.parent / "workflows/release.yml").read_text(encoding="utf-8")
+        step = workflow.split('      - name: "[Unix] Trim LLVM for release"', 1)[1]
+        script = step.split("        run: |\n", 1)[1].split("      - name:", 1)[0]
+        script = textwrap.dedent(script).replace("${{ matrix.os_name }}", platform)
+        result = subprocess.run([bash_program(), "-eo", "pipefail", "-s"], input=script,
+                                text=True, capture_output=True, cwd=self.root, timeout=15,
+                                env=dict(os.environ, GITHUB_ENV=str(self.root / "env")))
+        if fails:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("LLDB", result.stderr + result.stdout)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rebase_flattened_bindings(self):
+        for platform, arch in (("linux-x64", "x86_64"), ("linux-arm64", "aarch64")):
+            with self.subTest(platform=platform):
+                binding = self.lib / f"_lldb.cpython-314-{arch}-linux-gnu.so"
+                binding.symlink_to("../../../../liblldb.so")
+                self.trim(platform)
+                self.assertEqual(os.readlink(binding), "liblldb.so")
+                self.assertTrue(binding.samefile(self.library))
+                self.trim(platform)
+                self.assertEqual(os.readlink(binding), "liblldb.so")
+
+    def test_reject_missing_library(self):
+        self.library.unlink()
+        self.binding.symlink_to("../../../../liblldb.so")
+        self.trim(fails=True)
+
+    def test_reject_outside_binding_and_indirect_escape(self):
+        (self.root / "outside").touch()
+        self.binding.symlink_to("../../../../outside")
+        self.trim(fails=True)
+        self.binding.unlink()
+        self.binding.symlink_to("liblldb.so")
+        self.library.unlink()
+        self.library.symlink_to("../../../../outside")
+        self.trim(fails=True)
+
+    def test_preserve_other_libraries_and_regular_files(self):
+        other = self.lib / "libclang.so"
+        other.symlink_to("libclang.so.23")
+        self.trim()
+        self.binding.write_bytes(b"regular")
+        self.trim()
+        self.assertEqual(self.binding.read_bytes(), b"regular")
+        self.assertEqual(os.readlink(other), "libclang.so.23")
+
+    def test_leave_macos_layout_alone(self):
+        self.binding.symlink_to("../../../../liblldb.so")
+        self.trim("macos-arm64")
+        self.assertEqual(os.readlink(self.binding), "../../../../liblldb.so")
+
+
 class MacToolchain(unittest.TestCase):
     def setUp(self):
         self.bash = bash_program()

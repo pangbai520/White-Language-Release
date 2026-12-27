@@ -1300,6 +1300,19 @@ jobs:
           LLVM_BIN="release_pkg/tools/llvm/bin"
           LLVM_ROOT="${LLVM_BIN%/bin}"
           if [[ "${{ matrix.os_name }}" == linux-* ]]; then
+            # Staging flattens Python's LLDB binding into lib beside liblldb.so.
+            # Its original relative link now points outside the package.
+            for binding in "$LLVM_ROOT"/lib/_lldb.cpython-*.so; do
+              [ -L "$binding" ] || continue
+              if [[ "$(readlink "$binding")" == ../../../../liblldb.so ]]; then
+                ln -sfn liblldb.so "$binding"
+              fi
+              if ! target=$(realpath -e "$binding") ||
+                 [[ ! -f "$target" || "$target" != "$(realpath -e "$LLVM_ROOT/lib")/"* ]]; then
+                echo "::error::Missing or out-of-tree LLDB binding target for $binding"
+                exit 1
+              fi
+            done
             export LD_LIBRARY_PATH="$PWD/release_pkg/tools/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           fi
