@@ -11,6 +11,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -31,7 +32,46 @@ workspace = load("bootstrap-workspace")
 checkpoint = load("compiler-checkpoint")
 
 
+class WindowsToolchain(unittest.TestCase):
+    def test_extract_toolchain_and_bootstrap_without_unzip(self):
+        workflows = SCRIPTS.parent / "workflows"
+        cases = [("release.yml", "llvm_full", ".llvm-cache/windows-x64/llvm.zip"),
+                 ("release.yml", "boot_env", "boot_dl/portable.zip"),
+                 ("wir-validation.yml", "bootstrap", "download/portable.zip")]
+        for workflow, destination, archive in cases:
+            with self.subTest(destination=destination), tempfile.TemporaryDirectory() as tmp:
+                content = (workflows / workflow).read_text(encoding="utf-8")
+                self.assertNotIn("unzip ", content)
+                command = re.search(r'python -m zipfile -e (.*?) ' + destination + r'\b', content)
+                self.assertIsNotNone(command)
+                arg = command[1].strip('"').replace("${{ matrix.os_name }}", "windows-x64")
+                arg = arg.replace("${{ matrix.archive_name }}", "llvm.zip").replace("$ARCHIVE", archive)
+                root = Path(tmp)
+                (root / archive).parent.mkdir(parents=True)
+                member = "llvm/bin/clang.exe" if destination == "llvm_full" else "bin/wlc.exe"
+                with zipfile.ZipFile(root / archive, "w") as out:
+                    out.writestr(member, b"compiler")
+                path, = root.glob(arg)
+                subprocess.run([sys.executable, "-m", "zipfile", "-e", path, destination], cwd=root, check=True)
+                self.assertEqual((root / destination / member).read_bytes(), b"compiler")
+
+
 class LinuxX86Toolchain(unittest.TestCase):
+    def test_i386_builder_can_match_security_updates_in_the_base_image(self):
+        bash = bash_program()
+        if not bash:
+            self.skipTest("Bash is required to run the apt source setup")
+        setup = (SCRIPTS / "setup-linux-x86-clang.sh").read_text(encoding="utf-8")
+        function = setup[setup.index("write_source()"):setup.index("export DEBIAN_FRONTEND")]
+        with tempfile.TemporaryDirectory() as tmp:
+            for scheme in ("http", "https"):
+                script = function + f"sources=list\nwrite_source {scheme}\n"
+                subprocess.run([bash, "-s"], input=script, cwd=tmp, text=True, check=True)
+                lines = (Path(tmp) / "list").read_text().splitlines()
+                prefix = f"deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] {scheme}://deb.debian.org/"
+                self.assertEqual(lines, [prefix + "debian bookworm main", prefix + "debian bookworm-updates main",
+                                         prefix + "debian-security bookworm-security main"])
+
     def test_i386_package_downloads_use_the_address_resolved_by_the_runner(self):
         workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
         targets = json.loads(re.search(r"all_targets='([^']+)'", workflow)[1])

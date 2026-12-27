@@ -14,7 +14,13 @@ apt() {
     apt-get -o Dir::Etc::sourcelist="$sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 "$@"
 }
 write_source() {
-    printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s://deb.debian.org/debian bookworm main\n' "$1" > "$sources"
+    # The slim image can already have a libc6 update from bookworm-security.
+    # libc6-dev must come from the same version as the installed runtime.
+    cat > "$sources" <<EOF
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] $1://deb.debian.org/debian bookworm main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] $1://deb.debian.org/debian bookworm-updates main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] $1://deb.debian.org/debian-security bookworm-security main
+EOF
 }
 export DEBIAN_FRONTEND=noninteractive
 # The slim builder omits CA roots. Use signed apt metadata to get them before

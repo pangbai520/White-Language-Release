@@ -428,7 +428,7 @@ jobs:
         run: |
           rm -rf llvm_full
           mkdir -p llvm_full
-          unzip -q ".llvm-cache/${{ matrix.os_name }}/${{ matrix.archive_name }}" -d llvm_full
+          python -m zipfile -e ".llvm-cache/${{ matrix.os_name }}/${{ matrix.archive_name }}" llvm_full
           LLVM_ROOT=$(find llvm_full -mindepth 1 -maxdepth 1 -type d | head -n 1)
           if [ -z "$LLVM_ROOT" ] || [ ! -f "$LLVM_ROOT/bin/clang.exe" ]; then
             echo "::error::The cached LLVM archive does not contain a complete Windows toolchain."
@@ -622,7 +622,7 @@ jobs:
           echo "Bootstrapping from previous release: $PREV_TAG"
           if [ ! -f boot_env/bin/wlc.exe ]; then
             gh release download "$PREV_TAG" -R ${{ github.repository }} --pattern "WhiteLanguage-Windows-${{ matrix.package_arch }}-Portable-*.zip" --dir boot_dl --clobber
-            unzip -q boot_dl/*.zip -d boot_env
+            python -m zipfile -e boot_dl/*.zip boot_env
           fi
           rm -f boot_dl/*.zip
 

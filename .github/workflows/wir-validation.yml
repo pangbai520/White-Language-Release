@@ -129,7 +129,7 @@ jobs:
           gh release download "$BOOTSTRAP_TAG" -R "$GITHUB_REPOSITORY" --pattern "$ARCHIVE_PATTERN" --dir bootstrap_download --clobber 2>&1 | tee artifacts/bootstrap.log
           ARCHIVE=$(find bootstrap_download -maxdepth 1 -type f | head -n 1)
           if [ -z "$ARCHIVE" ]; then echo "bootstrap asset was not downloaded" | tee -a artifacts/bootstrap.log; exit 1; fi
-          if [ "$ARCHIVE_KIND" = zip ]; then unzip -q "$ARCHIVE" -d bootstrap; else tar -xzf "$ARCHIVE" -C bootstrap; fi
+          if [ "$ARCHIVE_KIND" = zip ]; then python -m zipfile -e "$ARCHIVE" bootstrap; else tar -xzf "$ARCHIVE" -C bootstrap; fi
           cp -a source_repo/std/. bootstrap/std/
           if [ -d source_repo/runtime ]; then cp -a source_repo/runtime/. bootstrap/runtime/; fi
           BOOTSTRAP_WLC="$PWD/bootstrap/bin/wlc${{ matrix.exe_suffix }}"
