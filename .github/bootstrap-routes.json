@@ -13,5 +13,10 @@
     "mode": "linear",
     "release": "v0.3.8-alpha2",
     "seed": "056af5f76cfea66febbc4e03b9975368140b85cd"
+  },
+  "8c839e0ff3507ab92325d3074794dfac7a2dfd4c": {
+    "mode": "linear",
+    "release": "v0.3.8-alpha3",
+    "seed": "78d70f815f50a8318b6865f44fc67b9f3fb979c4"
   }
 }
