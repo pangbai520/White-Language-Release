@@ -1,6 +1,7 @@
 """Local regressions for release planning, deadlines and diagnostic handling."""
 import importlib.util
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -749,6 +751,128 @@ class Diagnostics(unittest.TestCase):
                 self.validation.diagnostic(self.source, "-O0")
 
 
+class NativeBootstrap(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = root = Path(directory.name)
+        (root / "std").mkdir()
+        (root / "hop/std").mkdir(parents=True)
+        (root / "tests/diagnostics/failures").mkdir(parents=True)
+        (root / "tests/good.wl").touch()
+        (root / "tests/diagnostics/failures/bad.wl").touch()
+        (root / "seed").touch()
+        self.args = SimpleNamespace(source=root, wlc=root / "seed", artifacts=root / "logs",
+                                    std_root=None, clang=None, levels=["-O2"], linker="white",
+                                    native_only=True, bootstrap_source=[root / "hop"])
+
+    def test_only_seed_binary_is_extracted(self):
+        with zipfile.ZipFile(self.root / "seed.zip", "w") as archive:
+            archive.writestr("bin/wlc.exe", b"windows")
+            archive.writestr("tools/llvm/bin/clang.exe", b"unused")
+        with zipfile.ZipFile(self.root / "legacy.zip", "w") as archive:
+            archive.writestr(r"bin\wlc.exe", b"windows")
+        with tarfile.open(self.root / "seed.tar.gz", "w:gz") as archive:
+            for name in ("./tools/llvm/bin/clang", "./bin/wlc"):
+                member = tarfile.TarInfo(name)
+                member.size = len(name)
+                archive.addfile(member, io.BytesIO(name.encode()))
+        for archive, name, data in [("seed.zip", "wlc.exe", b"windows"), ("legacy.zip", "wlc.exe", b"windows"),
+                                    ("seed.tar.gz", "wlc", b"./bin/wlc")]:
+            directory = self.root / (archive + "-seed")
+            result = machine.extract_seed(self.root / archive, directory)
+            self.assertEqual(list(directory.iterdir()), [directory / name])
+            self.assertEqual(result.read_bytes(), data)
+
+    def test_native_bootstrap_runs_tests_only_with_generation_three(self):
+        validation = machine.Validation(self.args)
+        compilers = []
+        tested = []
+        def build(args, *unused, **kwargs):
+            if "--version" in args:
+                self.assertNotIn("--verbose", args)
+                return "wlc"
+            if args[0] == "/usr/bin/codesign":
+                return ""
+            self.assertIn("--backend=machine", args)
+            if "-c" not in args:
+                self.assertIn("--linker=white", args)
+                compilers.append(args[0])
+            if "cwd" in kwargs:
+                self.assertEqual(kwargs["env"]["WL_PATH"], str(self.root / "hop"))
+            args[-1].write_bytes(b"first" if args[-1].parent.name == "machine-gen1" else b"stable")
+        def test(*args):
+            tested.append(validation.compiler)
+        with patch.object(machine, "check_object"), patch.object(validation, "required", side_effect=build), \
+                patch.object(validation, "smoke", test), patch.object(validation, "positive", test), \
+                patch.object(validation, "diagnostic", test), patch.object(validation, "ffi") as ffi:
+            self.assertEqual(validation.run(), 0)
+            ffi.assert_not_called()
+        images = [validation.out / f"machine-gen{i}" / ("wlc" + validation.suffix) for i in (1, 2, 3)]
+        self.assertEqual(compilers, [self.args.wlc, validation.out / ("bootstrap-1" + validation.suffix), *images[:2]])
+        self.assertEqual(tested, [images[2]] * 3)
+        self.assertEqual(validation.env["WL_PATH"], str(self.root))
+        self.assertNotIn("LD_LIBRARY_PATH", validation.env)
+        self.assertFalse(Path(validation.env["PATH"]).exists())
+
+    def test_failed_native_bootstrap_never_tests_the_seed(self):
+        validation = machine.Validation(self.args)
+        with patch.object(validation, "smoke") as smoke, \
+                patch.object(validation, "bootstrap_to_target", side_effect=RuntimeError("intermediate compiler failed")):
+            self.assertEqual(validation.run(), 1)
+            self.assertEqual(validation.boot_status, "failed")
+            smoke.assert_not_called()
+
+    def test_native_commands_require_machine_trace_and_reject_external_tools(self):
+        validation = machine.Validation(self.args)
+        for trace in (b"", b"Lowered source through the machine backend\nProgram: /usr/bin/xcrun"):
+            with patch.object(machine.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=trace)):
+                with self.assertRaises(AssertionError):
+                    validation.command([validation.compiler, "x.wl", "--backend=machine", "--linker=white"])
+        (self.root / "tools/llvm").mkdir(parents=True)
+        with self.assertRaises(AssertionError):
+            validation.run()
+
+    def test_interop_keeps_ffi_and_drivers_without_repeating_the_suite(self):
+        self.args.native_only = False
+        self.args.interop_only = self.args.drivers = True
+        self.args.bootstrap_source = []
+        self.args.clang = self.root / "clang"
+        self.args.clang.touch()
+        validation = machine.Validation(self.args)
+        with patch.object(validation, "required", return_value="wlc"), patch.object(validation, "smoke"), \
+                patch.object(validation, "self_build"), patch.object(validation, "positive") as positive, \
+                patch.object(validation, "diagnostic") as diagnostic, patch.object(validation, "ffi") as ffi, \
+                patch.object(validation, "driver_tests") as drivers:
+            self.assertEqual(validation.run(), 0)
+            positive.assert_not_called()
+            diagnostic.assert_not_called()
+            drivers.assert_called_once()
+            ffi.assert_called_once_with("-O2")
+
+    def test_reference_build_and_tests_use_llvm_only_when_requested(self):
+        bash = bash_program()
+        if not bash:
+            self.skipTest("Bash is required to exercise the reference build")
+        workflow = (SCRIPTS.parent / "workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("contains(needs.prepare-release.outputs.native_matrix, matrix.os_name) && "
+                      "'--backend=llvm --linker=clang' || ''", workflow)
+        scripts = re.findall(r'          read -r -a llvm_flags <<< "\$LLVM_FLAGS"\n'
+                             r'          run_bootstrap_attempt\(\) \{.*?\n          \}', workflow, re.S)
+        self.assertEqual(len(scripts), 2)
+        for step in ("Run language, integration, and end-to-end tests", "Run diagnostic tests", "Run FFI tests"):
+            body = workflow.split("      - name: " + step + "\n", 1)[1].split("      - name:", 1)[0]
+            calls = [line for line in body.splitlines() if '"$WLC" ' in line]
+            self.assertTrue(calls)
+            self.assertTrue(all('"${llvm_flags[@]}"' in line for line in calls))
+        for body in scripts:
+            for flags in ("", "--backend=llvm --linker=clang"):
+                script = 'python() { printf "%s\\n" "$@"; }\n' + body + '\nrun_bootstrap_attempt wlc src/wlc.wl -Oz\n'
+                result = subprocess.run([bash, "-es"], input=script, capture_output=True, text=True, check=True,
+                                        env=dict(os.environ, LLVM_FLAGS=flags, GITHUB_WORKSPACE=str(self.root)))
+                self.assertEqual(result.stdout.splitlines()[2:], ["wlc", "src/wlc.wl", "-Oz", *flags.split()])
+
+
 class MachineSmoke(unittest.TestCase):
     def smoke(self, arch, elf_machine, linker, trace=""):
         with tempfile.TemporaryDirectory(prefix="white-ci-machine-") as temporary:
@@ -884,7 +1008,7 @@ class MachineSmoke(unittest.TestCase):
         if not bash:
             self.skipTest("Bash is required to run the workflow step")
         workflow = (SCRIPTS.parent / "workflows/release.yml").read_text(encoding="utf-8")
-        step = workflow.split("- name: Validate experimental machine backend\n", 1)[1]
+        step = workflow.split("- name: Compare packaged linkers and test C interop\n", 1)[1]
         step, logs = step.split("- name: Store machine validation logs\n", 1)
         for target in ("windows-x64", "linux-x64", "linux-arm64", "macos-arm64"):
             self.assertIn(f"matrix.os_name == '{target}'", step.split("run: |", 1)[0])
@@ -895,6 +1019,10 @@ class MachineSmoke(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="white-ci-machine-step-") as temporary:
             root = Path(temporary)
+            tools = root / "release_pkg/tools/llvm/bin"
+            tools.mkdir(parents=True)
+            (tools / "ld.lld.exe").write_bytes(b"lld")
+            (tools / "clang.exe").write_bytes(b"clang")
             legacy = root / "source_repo/src/compiler/machine/pipeline.wl"
             legacy.parent.mkdir(parents=True)
             legacy.touch()
@@ -911,7 +1039,8 @@ class MachineSmoke(unittest.TestCase):
                         else:
                             driver.unlink(missing_ok=True)
                         result = subprocess.run([bash, "-s"], input=script, cwd=root, text=True,
-                            env=dict(os.environ, MACHINE_PLATFORM=target, OPERATION=operation),
+                            env=dict(os.environ, MACHINE_PLATFORM=target, OPERATION=operation,
+                                     LLVM_FLAGS="" if operation == "repair" else "--backend=llvm --linker=clang"),
                             capture_output=True, check=True)
                         calls = [line.split("--artifacts ")[1] for line in result.stdout.splitlines()
                                  if "--artifacts " in line]
@@ -919,7 +1048,13 @@ class MachineSmoke(unittest.TestCase):
                         if target in ("windows-x64", "linux-x64"):
                             expected.append("machine-validation/clang --levels O0 O2 Oz")
                         if operation != "repair" or available:
-                            suffix = "" if operation == "repair" else " --drivers"
+                            suffix = ""
+                            if operation != "repair":
+                                if target == "windows-x64":
+                                    suffix += " --clang source_repo/tools/llvm/bin/clang.exe"
+                                    self.assertEqual((root / "source_repo/tools/llvm/bin/lld-link.exe").read_bytes(), b"lld")
+                                    self.assertFalse((tools / "lld-link.exe").exists())
+                                suffix += " --drivers --interop-only"
                             expected.append("machine-validation/white --levels O0 O2 Oz --linker white" + suffix)
                         self.assertEqual(calls, expected)
 

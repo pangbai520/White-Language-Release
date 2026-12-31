@@ -1,8 +1,12 @@
 """A merge release must build through its declared source parent, then the merge."""
 import json
+import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
+import textwrap
 import unittest
 
 import test_workflows as helpers
@@ -13,6 +17,75 @@ resume = helpers.load('bootstrap-resume')
 
 
 class Routes(helpers.History):
+    def test_native_hosts_follow_the_requested_matrix_and_keep_old_repairs(self):
+        workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
+        builds = json.loads(re.search(r"all_targets='([^']+)'", workflow)[1])
+        tag = 'v0.3.8-alpha3'
+        seed = self.change('std/lib.wl', 'seed std')
+        self.git('tag', tag)
+        final = self.change('src/wlc.wl', 'target')
+        for old in (self.base, seed):
+            self.assertEqual(plan.native_matrix(self.repo, old, tag, builds, 'repair'), [])
+        for op in ('validate', 'repair', ''):
+            rows = plan.native_matrix(self.repo, final, tag, builds, op)
+            by_host = {row['os_name']: row for row in rows}
+            self.assertEqual(set(by_host), {'windows-x64', 'linux-x64', 'linux-arm64', 'macos-arm64'})
+            self.assertEqual(by_host['macos-arm64']['runner'], 'macos-15')
+            self.assertEqual(by_host['windows-x64']['seed_asset'], 'WhiteLanguage-Windows-x64-Portable-0.3.8-alpha3.zip')
+            self.assertEqual(by_host['linux-arm64']['seed_asset'], 'whitelang-linux-arm64-0.3.8-alpha3.tar.gz')
+            for row in builds:
+                expected = [by_host[row['os_name']]] if row['os_name'] in by_host else []
+                self.assertEqual(plan.native_matrix(self.repo, final, tag, [row], op), expected)
+
+    def test_native_step_uses_checked_sources_and_bridges_setenv_before_the_target(self):
+        bash = helpers.bash_program()
+        if not bash:
+            self.skipTest('Bash is required to exercise the release step')
+        workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
+        step = workflow.split('      - name: Bootstrap and run the White suite without LLVM\n', 1)[1]
+        body = textwrap.dedent(step.split('        run: |\n', 1)[1].split('      - name:', 1)[0])
+        self.change('std/lib.wl', 'old std')
+        tables = ['src/linker/elf/system.wl', 'src/linker/macho/executable.wl']
+        for path in tables:
+            self.change(path, 'old linker')
+        base = self.git('rev-parse', 'HEAD')
+        middle = self.change('src/wlc.wl', 'parent')
+        for path in tables + ['std/lib.wl', 'src/wlc.wl']:
+            (self.repo / path).write_text('setenv\n')
+        self.git('commit', '-am', 'use setenv')
+        target = self.git('rev-parse', 'HEAD')
+        body = body.replace('377e441b826fbb48b062424fdc24bf99ca3ca41a', target)
+        # Run the actual planner and archive commands in a disposable checkout.
+        for host in ('Linux', 'macOS', 'Windows'):
+            root = self.repo / host
+            scripts = root / '.github/scripts'
+            scripts.mkdir(parents=True)
+            shutil.copyfile(SCRIPTS / 'bootstrap-plan.py', scripts / 'bootstrap-plan.py')
+            (scripts.parent / 'bootstrap-routes.json').write_text('{}')
+            self.git('clone', '-q', '--no-hardlinks', '.', host + '/source_repo')
+            script = '''python() {
+                if [[ "$1" == -B ]]; then printf '%s\\n' "$@"; else "$PYTHON" "$@"; fi
+            }
+            ''' + body
+            env = dict(os.environ, TARGET_COMMIT=target, SOURCE_BASE_COMMIT=base, RUNNER_OS=host,
+                       SEED_ASSET='seed.tar.gz', PYTHON=Path(sys.executable).as_posix())
+            result = subprocess.run([bash, '-s'], cwd=root, env=env, input=script, text=True,
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = result.stdout.splitlines()
+            self.assertIn('--native-only', args)
+            self.assertEqual(args[args.index('--linker') + 1], 'white')
+            self.assertEqual(args[args.index('--levels')+1:args.index('--bootstrap-source')], ['O0', 'O2', 'Oz'])
+            expected = ['route/' + middle] + ([] if host == 'Windows' else ['route/setenv'])
+            self.assertEqual([args[i+1] for i, flag in enumerate(args) if flag == '--bootstrap-source'], expected)
+            self.assertEqual((root / 'source_repo/src/wlc.wl').read_text(), 'setenv\n')
+            if host != 'Windows':
+                bridge = root / 'route/setenv'
+                self.assertEqual((bridge / 'src/wlc.wl').read_text(), 'parent\n')
+                self.assertEqual((bridge / 'std/lib.wl').read_text(), 'old std\n')
+                for path in tables:
+                    self.assertEqual((bridge / path).read_text(), 'setenv\n')
+
     def test_linear_prerelease_replays_every_generation_and_resumes_only_after_seed(self):
         tag = 'v0.3.8-alpha2'
         seed = self.change('src/wlc.wl', 'published seed')
@@ -262,7 +335,7 @@ class Routes(helpers.History):
                                  '--route-file', str(path)], capture_output=True, check=True)
         self.assertEqual(result.stdout, ('\n'.join([code, endpoint, final])+'\n').encode())
         workflow = (SCRIPTS.parent/'workflows/release.yml').read_text(encoding='utf-8')
-        self.assertEqual(workflow.count('--route-file'), 4)
+        self.assertEqual(workflow.count('--route-file'), 5)
         self.assertEqual(workflow.count('--route-file ../.github/bootstrap-routes.json'), 2)
         self.assertIn('--target "$FINAL_COMMIT" --route-file', workflow)
         for name in ['release.yml', 'wir-validation.yml']:

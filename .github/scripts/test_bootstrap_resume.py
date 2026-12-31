@@ -182,7 +182,10 @@ class RepairSeeds(unittest.TestCase):
         self.assertIn('ref: ${{ steps.config.outputs.source_ref }}', workflow)
         self.assertIn('merge-base --is-ancestor "refs/tags/$TARGET_TAG" "$TARGET_SOURCE"', workflow)
         self.assertEqual(workflow.count('git checkout --detach "$FINAL_COMMIT"'), 2)
-        self.assertIn('if: always() && needs.prepare-release.outputs.publish == \'true\'', workflow)
+        publish = workflow.split('  publish-release:\n', 1)[1].split('    runs-on:', 1)[0]
+        self.assertIn("always() && needs.prepare-release.outputs.publish == 'true'", publish)
+        self.assertIn('needs: [prepare-release, native-tests, build-and-package, build-linux-armv7]', publish)
+        self.assertIn("(needs.prepare-release.outputs.native_matrix == '[]' || needs.native-tests.result == 'success')", publish)
         self.assertIn('if: github.event_name == \'workflow_dispatch\' && inputs.operation == \'sync-r2\'', workflow)
         resume_step = workflow.split('      - name: Resume repair from an ancestor snapshot', 1)[1].split('      - name:', 1)[0]
         self.assertIn("inputs.operation == 'validate'", resume_step)
