@@ -1001,6 +1001,8 @@ class MachineSmoke(unittest.TestCase):
         step = workflow.split("- name: Validate native machine output and self-bootstrap", 1)[1].split("- name:", 1)[0]
         self.assertIn("source_repo/tests/linker/run_drivers.py", step)
         self.assertIn("flags+=(--linker white --drivers)", step)
+        self.assertIn("SDKROOT=$(xcrun --sdk macosx --show-sdk-path)", step)
+        self.assertIn("export SDKROOT", step)
         self.assertIn('--levels O0 O2 Oz "${flags[@]}"', step)
 
     def test_release_step_validates_both_x64_linkers_and_white_on_arm64(self):
@@ -1015,7 +1017,17 @@ class MachineSmoke(unittest.TestCase):
             self.assertIn(f"matrix.os_name == '{target}'", logs.split("uses:", 1)[0])
         self.assertIn("machine-validation/*/*.json", logs)
         script = textwrap.dedent(step.split("run: |\n", 1)[1])
-        script = 'python() { echo "$*"; }\n' + script
+        script = '''xcrun() {
+            [[ "$*" == "--sdk macosx --show-sdk-path" ]] || return 1
+            echo "/Xcode/SDK with spaces"
+        }
+        python() {
+            if [[ "$MACHINE_PLATFORM" == macos-arm64 ]]; then
+                env | grep -Fxq "SDKROOT=/Xcode/SDK with spaces" || return 1
+            fi
+            echo "$*"
+        }
+        ''' + script
 
         with tempfile.TemporaryDirectory(prefix="white-ci-machine-step-") as temporary:
             root = Path(temporary)

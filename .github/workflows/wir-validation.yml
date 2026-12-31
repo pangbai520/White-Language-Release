@@ -223,6 +223,8 @@ jobs:
           fi
           if [[ "$OSTYPE" == darwin* ]]; then
             unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+            SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+            export SDKROOT
             export MACOSX_DEPLOYMENT_TARGET=11.0
           fi
           python .github/scripts/validate-machine.py --wlc "$WLC" --source source_repo \
