@@ -703,11 +703,37 @@ class Diagnostics(unittest.TestCase):
         self.diagnostic([(0, "Build success"), (1, "RuntimeError: bounds")])
 
     def test_compile_error_can_match_the_expectation(self):
-        self.diagnostic([(1, "RuntimeError: bounds")])
+        self.source.write_text('// Expected Error: "TypeError: bad"\n', encoding="utf-8")
+        self.diagnostic([(1, "TypeError: bad")])
+        with self.assertRaises(AssertionError):
+            self.diagnostic([(1, "InternalCompilerError: TypeError: bad")])
+        with self.assertRaises(AssertionError):
+            self.diagnostic([(0, "Build success"), (1, "TypeError: bad")])
+
+    def test_runtime_error_requires_a_successful_compile(self):
+        with self.assertRaises(AssertionError):
+            self.diagnostic([(1, "RuntimeError: bounds")])
 
     def test_metadata_accepts_trailing_whitespace(self):
         self.source.write_text('// Expected Error: "RuntimeError: bounds" \t\n', encoding="utf-8")
-        self.diagnostic([(1, "RuntimeError: bounds")])
+        self.diagnostic([(0, "Build success"), (1, "RuntimeError: bounds")])
+
+    def test_dict_key_can_fail_during_lowering_or_at_runtime(self):
+        error = "fatal: Dict key is not hashable"
+        self.source.write_text(f'// Expected Error: "{error}"\n', encoding="utf-8")
+        self.diagnostic([(1, "TypeError: " + error)])
+        self.diagnostic([(0, "Build success"), (1, error)])
+        with self.assertRaises(AssertionError):
+            self.diagnostic([(1, "Error: " + error)])
+        with self.assertRaises(AssertionError):
+            self.diagnostic([(124, "TypeError: " + error)])
+
+    def test_runtime_failure_rejects_crashes_and_timeouts(self):
+        self.source.write_text('// Expected Error: "fatal: bounds"\n', encoding="utf-8")
+        self.diagnostic([(0, "Build success"), (1, "fatal: bounds")])
+        for code in (-11, 124, 137):
+            with self.subTest(code=code), self.assertRaises(AssertionError):
+                self.diagnostic([(0, "Build success"), (code, "fatal: bounds")])
 
     def test_timeout_with_expected_text_still_fails(self):
         with self.assertRaises(AssertionError):
@@ -749,7 +775,8 @@ class MachineSmoke(unittest.TestCase):
                     return 0, "Lowered source through the machine backend\n" + trace
                 return 0, "PASS:"
 
-            with patch.object(machine.os, "name", "posix"), patch.object(machine.platform, "machine", return_value=arch):
+            with patch.object(machine.os, "name", "posix"), patch.object(machine.sys, "platform", "linux"), \
+                    patch.object(machine.platform, "machine", return_value=arch):
                 with patch.object(validation, "command", side_effect=command):
                     validation.smoke("-O0")
             return [args for args in calls if args[0] == validation.compiler and "--linker=white" in args]
@@ -773,6 +800,85 @@ class MachineSmoke(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "Program: clang"):
             self.smoke("x86_64", 62, "white", "Program: clang")
 
+    def test_apple_silicon_header(self):
+        with patch.object(machine.sys, "platform", "darwin"), patch.object(machine.platform, "machine", return_value="arm64"):
+            self.assertEqual(machine.host_target(), "arm64-apple-darwin")
+            header = bytes.fromhex("cffaedfe 0c000001 00000000 01000000") + bytes(16)
+            machine.check_object(header)
+            for bad in (header[:16], header[:4] + bytes(4) + header[8:], header[:12] + bytes(20)):
+                with self.assertRaises(AssertionError):
+                    machine.check_object(bad)
+        with patch.object(machine.sys, "platform", "darwin"), patch.object(machine.platform, "machine", return_value="x86_64"):
+            with self.assertRaises(RuntimeError):
+                machine.host_target()
+
+    def validation(self):
+        temporary = tempfile.TemporaryDirectory(prefix="white-machine-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        return machine.Validation(SimpleNamespace(source=root, wlc=root / "wlc", artifacts=root / "logs",
+            std_root=root, clang=root / "clang", levels=["-O0"], linker="white"))
+
+    def test_bootstrap_rejects_image_and_object_drift_and_checks_signatures(self):
+        validation = self.validation()
+        for drift in ("object", "image", None):
+            verified = []
+
+            def build(args, *unused):
+                if "-o" in args:
+                    path = args[-1]
+                    if "-c" in args:
+                        data = bytes.fromhex("cffaedfe 0c000001 00000000 01000000") + bytes(16)
+                        path.write_bytes(data + (b"x" if drift == "object" and "gen2" in path.name else b""))
+                    else:
+                        path.write_bytes(b"x" if drift == "image" and "gen2" in path.parent.name else b"wlc")
+                elif args[0] == "/usr/bin/codesign":
+                    self.assertEqual(args[1:3], ["--verify", "--strict"])
+                    verified.append(args[-1].parent.name)
+
+            with patch.object(machine.sys, "platform", "darwin"), patch.object(validation, "required", side_effect=build):
+                if drift:
+                    with self.assertRaisesRegex(AssertionError, "differ"):
+                        validation.self_build()
+                    self.assertEqual(validation.boot_status, "failed")
+                else:
+                    validation.self_build()
+                    self.assertEqual(verified, ["machine-gen1", "machine-gen2"])
+
+    def test_driver_report_must_be_fresh_complete_and_native(self):
+        validation = self.validation()
+        runner = validation.source / "tests/linker/run_drivers.py"
+        runner.parent.mkdir(parents=True)
+        runner.touch()
+        log = validation.out / "drivers.json"
+        report = dict(target="arm64-apple-darwin", passed=["native_aggregate_driver", "macho_driver"], failed=[])
+        log.write_text(json.dumps(report), encoding="utf-8")
+        with patch.object(machine, "host_target", return_value=report["target"]):
+            with patch.object(validation, "required"), self.assertRaises(FileNotFoundError):
+                validation.driver_tests()
+            for changes in (dict(passed=[]), dict(passed=["macho_driver"]), dict(failed=["other"]),
+                            dict(target="x86_64-unknown-linux-gnu"), {}):
+                def run(args, timeout):
+                    self.assertEqual(args[-1], log)
+                    log.write_text(json.dumps(dict(report, **changes)), encoding="utf-8")
+
+                with patch.object(validation, "required", side_effect=run):
+                    if changes:
+                        with self.assertRaises(AssertionError):
+                            validation.driver_tests()
+                    else:
+                        validation.driver_tests()
+
+    def test_standalone_machine_workflow(self):
+        workflow = (SCRIPTS.parent / "workflows/wir-validation.yml").read_text(encoding="utf-8")
+        matrix = workflow.split("if [ \"$BACKEND\" = machine ]; then", 1)[1].split("fi\n", 1)[0]
+        for target in ("windows-x64", "linux-x64", "linux-arm64", "macos-arm64"):
+            self.assertIn(f'.platform == "{target}"', matrix)
+        step = workflow.split("- name: Validate native machine output and self-bootstrap", 1)[1].split("- name:", 1)[0]
+        self.assertIn("source_repo/tests/linker/run_drivers.py", step)
+        self.assertIn("flags+=(--linker white --drivers)", step)
+        self.assertIn('--levels O0 O2 Oz "${flags[@]}"', step)
+
     def test_release_step_validates_both_x64_linkers_and_white_on_arm64(self):
         bash = bash_program()
         if not bash:
@@ -780,7 +886,7 @@ class MachineSmoke(unittest.TestCase):
         workflow = (SCRIPTS.parent / "workflows/release.yml").read_text(encoding="utf-8")
         step = workflow.split("- name: Validate experimental machine backend\n", 1)[1]
         step, logs = step.split("- name: Store machine validation logs\n", 1)
-        for target in ("windows-x64", "linux-x64", "linux-arm64"):
+        for target in ("windows-x64", "linux-x64", "linux-arm64", "macos-arm64"):
             self.assertIn(f"matrix.os_name == '{target}'", step.split("run: |", 1)[0])
             self.assertIn(f"matrix.os_name == '{target}'", logs.split("uses:", 1)[0])
         self.assertIn("machine-validation/*/*.json", logs)
@@ -792,7 +898,7 @@ class MachineSmoke(unittest.TestCase):
             legacy = root / "source_repo/src/compiler/machine/pipeline.wl"
             legacy.parent.mkdir(parents=True)
             legacy.touch()
-            drivers = {"linux-arm64": "elf/aarch64_startup.wl",
+            drivers = {"linux-arm64": "elf/aarch64_startup.wl", "macos-arm64": "macho/driver.wl",
                        "linux-x64": "elf/driver.wl", "windows-x64": "driver.wl"}
             for target, path in drivers.items():
                 driver = root / "source_repo/src/linker" / path
@@ -810,10 +916,11 @@ class MachineSmoke(unittest.TestCase):
                         calls = [line.split("--artifacts ")[1] for line in result.stdout.splitlines()
                                  if "--artifacts " in line]
                         expected = []
-                        if target != "linux-arm64":
+                        if target in ("windows-x64", "linux-x64"):
                             expected.append("machine-validation/clang --levels O0 O2 Oz")
                         if operation != "repair" or available:
-                            expected.append("machine-validation/white --levels O0 O2 Oz --linker white")
+                            suffix = "" if operation == "repair" else " --drivers"
+                            expected.append("machine-validation/white --levels O0 O2 Oz --linker white" + suffix)
                         self.assertEqual(calls, expected)
 
 

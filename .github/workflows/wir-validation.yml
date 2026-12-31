@@ -70,7 +70,7 @@ jobs:
           echo "bootstrap_tag=$BOOTSTRAP_TAG" >> "$GITHUB_OUTPUT"
           matrix='[{"runner":"windows-latest","platform":"windows-x64","target_triple":"x86_64-pc-windows-msvc","archive_pattern":"WhiteLanguage-Windows-x64-Portable-*.zip","archive_kind":"zip","exe_suffix":".exe"},{"runner":"ubuntu-latest","platform":"linux-x64","target_triple":"x86_64-unknown-linux-gnu","archive_pattern":"whitelang-linux-x64-*.tar.gz","archive_kind":"tar","exe_suffix":""},{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","target_triple":"aarch64-unknown-linux-gnu","archive_pattern":"whitelang-linux-arm64-*.tar.gz","archive_kind":"tar","exe_suffix":""},{"runner":"macos-15-intel","platform":"macos-x64","target_triple":"x86_64-apple-darwin","archive_pattern":"whitelang-macos-x64-*.tar.gz","archive_kind":"tar","exe_suffix":""},{"runner":"macos-15","platform":"macos-arm64","target_triple":"arm64-apple-darwin","archive_pattern":"whitelang-macos-arm64-*.tar.gz","archive_kind":"tar","exe_suffix":""}]'
           if [ "$BACKEND" = machine ]; then
-            matrix=$(printf '%s' "$matrix" | jq -c '[.[] | select(.platform == "windows-x64" or .platform == "linux-x64")]')
+            matrix=$(printf '%s' "$matrix" | jq -c '[.[] | select(.platform == "windows-x64" or .platform == "linux-x64" or .platform == "linux-arm64" or .platform == "macos-arm64")]')
           fi
           echo "native_matrix=$matrix" >> "$GITHUB_OUTPUT"
           {
@@ -215,9 +215,19 @@ jobs:
           set -euo pipefail
           export PATH="$PWD/bootstrap/tools/llvm/bin:$PATH"
           export LD_LIBRARY_PATH="$PWD/bootstrap/tools/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          flags=()
+          if [ -f source_repo/tests/linker/run_drivers.py ]; then
+            flags+=(--linker white --drivers)
+          elif [ "${{ matrix.platform }}" = macos-arm64 ] || [ "${{ matrix.platform }}" = linux-arm64 ]; then
+            flags+=(--linker white)
+          fi
+          if [[ "$OSTYPE" == darwin* ]]; then
+            unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+          fi
           python .github/scripts/validate-machine.py --wlc "$WLC" --source source_repo \
             --std-root bootstrap --clang "$PWD/bootstrap/tools/llvm/bin/clang$EXE_SUFFIX" \
-            --artifacts artifacts --levels O0 O2 Oz
+            --artifacts artifacts --levels O0 O2 Oz "${flags[@]}"
 
       - name: Run language, integration, memory, and diagnostics tests
         if: inputs.backend != 'machine'

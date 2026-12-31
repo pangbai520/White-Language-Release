@@ -1547,7 +1547,7 @@ jobs:
           echo "All FFI tests passed."
 
       - name: Validate experimental machine backend
-        if: matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64' || matrix.os_name == 'linux-arm64'
+        if: matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64' || matrix.os_name == 'linux-arm64' || matrix.os_name == 'macos-arm64'
         timeout-minutes: 150
         shell: bash
         env:
@@ -1567,9 +1567,14 @@ jobs:
             windows-x64) driver=src/linker/driver.wl ;;
             linux-x64) driver=src/linker/elf/driver.wl ;;
             linux-arm64) driver=src/linker/elf/aarch64_startup.wl ;;
+            macos-arm64)
+              driver=src/linker/macho/driver.wl
+              unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+              export MACOSX_DEPLOYMENT_TARGET=11.0
+              ;;
             *) exit 1 ;;
           esac
-          if [ "$MACHINE_PLATFORM" != linux-arm64 ]; then
+          if [ "$MACHINE_PLATFORM" = windows-x64 ] || [ "$MACHINE_PLATFORM" = linux-x64 ]; then
             python .github/scripts/validate-machine.py --wlc "$WLC" --source source_repo \
               --artifacts machine-validation/clang --levels O0 O2 Oz
           fi
@@ -1577,11 +1582,13 @@ jobs:
             echo "::notice::This source release predates the White linker for $MACHINE_PLATFORM."
             exit 0
           fi
+          drivers=()
+          if [ "$OPERATION" != repair ]; then drivers+=(--drivers); fi
           python .github/scripts/validate-machine.py --wlc "$WLC" --source source_repo \
-            --artifacts machine-validation/white --levels O0 O2 Oz --linker white
+            --artifacts machine-validation/white --levels O0 O2 Oz --linker white "${drivers[@]}"
 
       - name: Store machine validation logs
-        if: always() && (matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64' || matrix.os_name == 'linux-arm64')
+        if: always() && (matrix.os_name == 'windows-x64' || matrix.os_name == 'linux-x64' || matrix.os_name == 'linux-arm64' || matrix.os_name == 'macos-arm64')
         uses: actions/upload-artifact@v4
         with:
           name: machine-validation-${{ matrix.os_name }}
@@ -1655,7 +1662,7 @@ jobs:
         if: always() && matrix.os_name == 'macos-arm64'
         uses: actions/upload-artifact@v4
         with:
-          name: machine-validation-${{ matrix.os_name }}
+          name: machine-package-${{ matrix.os_name }}
           path: machine-validation/macos-package.log
           if-no-files-found: ignore
           retention-days: 14
