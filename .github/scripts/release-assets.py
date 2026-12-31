@@ -198,6 +198,21 @@ def checked_draft(repository, tag, release_id, expected):
     return release
 
 
+def check_recovered_bootstraps(repository, source, recovered, platforms):
+    # Packaging and the native suite run independently. A failed run can
+    # still have complete archives for hosts that failed their own tests.
+    required = set(recovered).intersection(platforms)
+    if not required:
+        return
+    pages = json.loads(gh('api', '--paginate', '--slurp',
+                          f'repos/{repository}/actions/runs/{source}/jobs?filter=latest&per_page=100'))
+    passed = {job['name'] for page in pages for job in page['jobs'] if job['conclusion'] == 'success'}
+    for name in sorted(required):
+        if f'White bootstrap and tests on {name}' not in passed:
+            print(f'::warning::Skipping {name} from run {source} without a successful White bootstrap.')
+            del recovered[name]
+
+
 def stage(repository, tag, commit, platform, output):
     current = read_artifacts(Path('current_assets'), tag, commit,
                              os.environ['GITHUB_RUN_ID'], os.environ['OPERATION'])
@@ -207,6 +222,7 @@ def stage(repository, tag, commit, platform, output):
         recovered = read_artifacts(Path('recovered_assets'), tag, commit, source, os.environ['SOURCE_OPERATION'])
         if not recovered and (os.environ.get('REQUESTED_RUN_ID') or os.environ['SOURCE_OPERATION'] == 'repair'):
             raise ValueError('No verified release artifacts in the requested run')
+        check_recovered_bootstraps(repository, source, recovered, json.loads(os.environ['NATIVE_PLATFORMS']))
 
     release = draft(repository, tag)
     if release and set(current) == set(plan.ASSETS) and platform == 'all':

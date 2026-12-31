@@ -149,7 +149,7 @@ class ReleaseAssets(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.enterContext(chdir(temp.name))
         self.enterContext(patch.dict(os.environ, GITHUB_RUN_ID='34', OPERATION='repair',
-                                     REQUESTED_RUN_ID='', SOURCE_RUN_ID='', PRERELEASE='true'))
+                                     REQUESTED_RUN_ID='', SOURCE_RUN_ID='', PRERELEASE='true', NATIVE_PLATFORMS='[]'))
         self.remote = {}
         self.exists = False
         self.published = False
@@ -161,6 +161,8 @@ class ReleaseAssets(unittest.TestCase):
         files = [dict(name=name, id=i, size=len(raw), digest='sha256:' + hashlib.sha256(raw).hexdigest())
                  for i, (name, raw) in enumerate(self.remote.items(), 1)]
         release = dict(id=7, tag_name=TAG, draft=not self.published, assets=files)
+        if args == ('api', '--paginate', '--slurp', f'repos/{REPO}/actions/runs/12/jobs?filter=latest&per_page=100'):
+            return json.dumps(self.job_pages)
         if args[:3] == ('api', '--paginate', '--slurp'):
             return json.dumps([[release] if self.exists else []])
         if args == ('api', f'repos/{REPO}/releases/7'):
@@ -294,6 +296,25 @@ class ReleaseAssets(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'manifest'):
             self.stage('windows-x64')
         self.assertEqual(self.writes, [])
+
+    def test_repair_requires_the_original_native_suite_even_when_rebuilding_another_host(self):
+        hosts = ['windows-x64', 'linux-x64', 'macos-arm64', 'linux-arm64']
+        os.environ['NATIVE_PLATFORMS'] = json.dumps(hosts)
+        self.artifact('macos-x64')
+        for host in set(assets.plan.ASSETS) - {'macos-x64'}:
+            self.artifact(host, recovered=True)
+        self.job_pages = [
+            dict(jobs=[dict(name='White bootstrap and tests on macos-arm64', conclusion='failure'),
+                       dict(name='Build for macos-arm64', conclusion='success'),
+                       dict(name='White bootstrap and tests on windows-x64', conclusion='skipped')]),
+            dict(jobs=[dict(name='White bootstrap and tests on linux-arm64', conclusion='success')]),
+        ]
+        # Windows contributes both an installer and a portable archive.
+        self.assertEqual(self.stage('macos-x64')['missing'], '4')
+        self.assertEqual(set(json.loads(self.remote[assets.INDEX])),
+                         set(assets.plan.ASSETS) - {'windows-x64', 'linux-x64', 'macos-arm64'})
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            assets.finalize(REPO, TAG, COMMIT, 7)
 
     def test_recovery_never_replaces_the_requested_platform_or_an_earlier_repair(self):
         self.artifact('linux-x64')

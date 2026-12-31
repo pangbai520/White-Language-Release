@@ -19,15 +19,19 @@ resume = helpers.load('bootstrap-resume')
 class Routes(helpers.History):
     def test_native_hosts_follow_the_requested_matrix_and_keep_old_repairs(self):
         workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
+        self.assertIn('name: White bootstrap and tests on ${{ matrix.os_name }}', workflow)
+        self.assertIn('native_platforms: ${{ steps.bootstrap.outputs.native_platforms }}', workflow)
+        self.assertIn('NATIVE_PLATFORMS: ${{ needs.prepare-release.outputs.native_platforms }}', workflow)
         builds = json.loads(re.search(r"all_targets='([^']+)'", workflow)[1])
         tag = 'v0.3.8-alpha3'
         seed = self.change('std/lib.wl', 'seed std')
         self.git('tag', tag)
         final = self.change('src/wlc.wl', 'target')
         for old in (self.base, seed):
-            self.assertEqual(plan.native_matrix(self.repo, old, tag, builds, 'repair'), [])
+            self.assertEqual(plan.native_platforms(self.repo, old, 'repair'), [])
         for op in ('validate', 'repair', ''):
-            rows = plan.native_matrix(self.repo, final, tag, builds, op)
+            hosts = plan.native_platforms(self.repo, final, op)
+            rows = plan.native_matrix(tag, builds, hosts)
             by_host = {row['os_name']: row for row in rows}
             self.assertEqual(set(by_host), {'windows-x64', 'linux-x64', 'linux-arm64', 'macos-arm64'})
             self.assertEqual(by_host['macos-arm64']['runner'], 'macos-15')
@@ -35,7 +39,7 @@ class Routes(helpers.History):
             self.assertEqual(by_host['linux-arm64']['seed_asset'], 'whitelang-linux-arm64-0.3.8-alpha3.tar.gz')
             for row in builds:
                 expected = [by_host[row['os_name']]] if row['os_name'] in by_host else []
-                self.assertEqual(plan.native_matrix(self.repo, final, tag, [row], op), expected)
+                self.assertEqual(plan.native_matrix(tag, [row], hosts), expected)
 
     def test_native_step_uses_checked_sources_and_bridges_setenv_before_the_target(self):
         bash = helpers.bash_program()

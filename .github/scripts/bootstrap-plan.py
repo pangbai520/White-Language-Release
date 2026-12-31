@@ -196,14 +196,18 @@ def choose_seed(repo, target, releases, platforms, route=None):
     return tag, source, target
 
 
-def native_matrix(repo, target, tag, builds, operation):
+def native_platforms(repo, target, operation):
     # alpha3 was the first published seed with White linking on all four hosts.
     # Rebuilding it (or an older release) still needs its original toolchain.
     if operation == "repair" and ancestor(repo, target, "refs/tags/v0.3.8-alpha3"):
         return []
+    return ["windows-x64", "linux-x64", "linux-arm64", "macos-arm64"]
+
+
+def native_matrix(tag, builds, platforms):
     return [dict(os_name=row["os_name"], runner=row["runner"],
                  seed_asset=ASSETS[row["os_name"]].replace("*", tag[1:]))
-            for row in builds if row["os_name"] in ("windows-x64", "linux-x64", "linux-arm64", "macos-arm64")]
+            for row in builds if row["os_name"] in platforms]
 
 
 def main():
@@ -238,10 +242,12 @@ def main():
     tag, source, target = choose_seed(args.source, args.target,
                                       json_stream(args.releases.read_text(encoding="utf-8")), platforms, route)
     commits = ordered_commits(args.source, source, target, route)
-    native = native_matrix(args.source, target, tag, args.build_matrix, args.build_operation)
+    hosts = native_platforms(args.source, target, args.build_operation)
+    native = native_matrix(tag, args.build_matrix, hosts)
     with args.github_output.open("a", encoding="utf-8") as stream:
         stream.write(f"bootstrap_tag={tag}\nsource_base_commit={source}\ntarget_commit={target}\n")
         stream.write(f"native_matrix={json.dumps(native)}\n")
+        stream.write(f"native_platforms={json.dumps(hosts)}\n")
     summary = ["### Bootstrap plan", "", f"- Seed release: `{tag}`", f"- Seed source: `{source}`",
                f"- Target source: `{target}`", f"- Compiler generations to visit: {len(commits)}", "",
                "```text", *commits, "```", ""]

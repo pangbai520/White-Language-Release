@@ -54,6 +54,7 @@ jobs:
     outputs:
       matrix: ${{ steps.config.outputs.matrix }}
       native_matrix: ${{ steps.bootstrap.outputs.native_matrix }}
+      native_platforms: ${{ steps.bootstrap.outputs.native_platforms }}
       release_tag: ${{ steps.config.outputs.release_tag }}
       version: ${{ steps.config.outputs.version }}
       platform: ${{ steps.config.outputs.platform }}
@@ -2111,6 +2112,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SOURCE_RUN_ID: ${{ steps.source-run.outputs.run_id }}
           SOURCE_OPERATION: ${{ steps.source-run.outputs.operation }}
+          NATIVE_PLATFORMS: ${{ needs.prepare-release.outputs.native_platforms }}
         run: python .github/scripts/release-assets.py stage
 
       - name: Recover snapshots from the previous run
