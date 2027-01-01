@@ -29,6 +29,7 @@ def load(name):
 
 plan = load("bootstrap-plan")
 machine = load("validate-machine")
+native_compiler = load("build-native-compiler")
 macos_lld = load("macos-lld")
 workspace = load("bootstrap-workspace")
 checkpoint = load("compiler-checkpoint")
@@ -815,6 +816,31 @@ class NativeBootstrap(unittest.TestCase):
         self.assertNotIn("LD_LIBRARY_PATH", validation.env)
         self.assertFalse(Path(validation.env["PATH"]).exists())
 
+    def test_default_builds_omit_toolchain_flags_and_still_require_white(self):
+        self.args.test_defaults = True
+        validation = machine.Validation(self.args)
+        source = self.root / "tests/good.wl"
+        bad = self.root / "tests/diagnostics/failures/bad.wl"
+        bad.write_text('// Expected Error: "unknown variable"\n', encoding="utf-8")
+        with patch.object(validation, "required", return_value="PASS:") as run, \
+                patch.object(validation, "command", return_value=(1, "TypeError: unknown variable")) as diagnose:
+            validation.positive(source, "-O2")
+            validation.diagnostic(bad, "-Oz")
+            for args in (run.call_args_list[0].args[0], diagnose.call_args.args[0]):
+                self.assertFalse(any(str(arg).startswith(("--backend", "--linker")) for arg in args))
+
+        trace = b"backend: machine\nlinker: white\nLowered source through the machine backend\n"
+        for text in (trace, trace.replace(b"white", b"clang"), trace + b"Program: clang"):
+            result = SimpleNamespace(returncode=0, stdout=text)
+            with patch.object(machine.subprocess, "run", return_value=result) as invoke:
+                args = [validation.compiler, source, "-o", self.root / "test"]
+                if text == trace:
+                    validation.command(args)
+                    self.assertIn("--verbose", invoke.call_args.args[0])
+                else:
+                    with self.assertRaises(AssertionError):
+                        validation.command(args)
+
     def test_failed_native_bootstrap_never_tests_the_seed(self):
         validation = machine.Validation(self.args)
         with patch.object(validation, "smoke") as smoke, \
@@ -873,6 +899,96 @@ class NativeBootstrap(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines()[2:], ["wlc", "src/wlc.wl", "-Oz", *flags.split()])
 
 
+class ReleaseCompiler(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        self.source = root / "source"
+        self.package = root / "package"
+        (self.source / "src").mkdir(parents=True)
+        (self.package / "bin").mkdir(parents=True)
+        (self.package / "tools/llvm/bin").mkdir(parents=True)
+        (self.package / "std").mkdir()
+        (self.package / "std/sys.wl").write_bytes(b"packaged std")
+        self.commit = "a" * 40
+        self.version = "0.3.8-alpha4"
+        self.date = "2026-12-31"
+        self.original = '\n'.join(f'const {key} : String = "unknown";'
+                                  for key in ("VERSION", "REVISION", "COMMIT_DATE"))
+        (self.source / "src/wlc.wl").write_text(self.original, encoding="utf-8")
+        self.builds = []
+
+    def build(self, platform, *, mismatch=False, wrong_version=False):
+        target = native_compiler.TARGETS[platform]
+        self.compiler = self.package / "bin" / ("wlc.exe" if platform == "windows-x64" else "wlc")
+        self.compiler.write_bytes(b"llvm")
+
+        def command(validation, args, *_):
+            if args[0] == "/usr/bin/codesign" or "--version" in args:
+                return ""
+            if "-vV" in args:
+                self.assertEqual(args[0].parent.name, "machine-gen3")
+                version = "devel" if wrong_version else self.version
+                return f"release: {version}\ncommit-hash: {self.commit}\ncommit-date: {self.date}\nhost: {target}"
+            if "-c" in args:
+                args[-1].write_bytes(b"object")
+                return ""
+            self.builds.append(args)
+            self.assertIn("--backend=machine", args)
+            self.assertIn("--linker=white", args)
+            self.assertEqual(Path("wlc.rc").resolve() in args, platform == "windows-x64")
+            work = Path(validation.env["WL_PATH"])
+            self.assertFalse((work / "tools").exists())
+            self.assertFalse(Path(validation.env["PATH"]).exists())
+            self.assertEqual((work / "std/sys.wl").read_bytes(), b"packaged std")
+            stamped = (work / "src/wlc.wl").read_text(encoding="utf-8")
+            for value in (self.version, self.commit, self.date):
+                self.assertIn(f'= "{value}";', stamped)
+            args[-1].write_bytes(b"different" if mismatch and len(self.builds) == 3 else b"native")
+
+        native = native_compiler.machine
+        with patch.object(native, "host_target", return_value=target), patch.object(native, "check_object"), \
+                patch.object(native.Validation, "required", command), \
+                patch.object(native_compiler.subprocess, "check_output", return_value=f"{self.commit}\n{self.date}\n"):
+            native_compiler.build(self.source, self.package, platform, self.version, self.commit)
+
+    def test_package_gets_the_stamped_third_generation_on_every_native_host(self):
+        for platform in native_compiler.TARGETS:
+            with self.subTest(platform=platform):
+                self.builds.clear()
+                self.build(platform)
+                self.assertEqual(self.compiler.read_bytes(), b"native")
+                self.assertEqual([args[0] for args in self.builds], [self.compiler, *[args[-1] for args in self.builds[:2]]])
+                self.assertEqual((self.source / "src/wlc.wl").read_text(encoding="utf-8"), self.original)
+
+    def test_failed_fixed_point_or_wrong_identity_preserves_reference_compiler(self):
+        with self.assertRaisesRegex(AssertionError, "executables differ"):
+            self.build("linux-x64", mismatch=True)
+        self.assertEqual(self.compiler.read_bytes(), b"llvm")
+        with self.assertRaisesRegex(ValueError, "compiler identity"):
+            self.build("macos-arm64", wrong_version=True)
+        self.assertEqual(self.compiler.read_bytes(), b"llvm")
+
+    def test_native_packaging_runs_after_checkpoint_restore_or_save_and_before_snapshots(self):
+        workflow = (SCRIPTS.parent / "workflows/release.yml").read_text(encoding="utf-8")
+        step = "      - name: Bootstrap the release compiler with White"
+        self.assertLess(workflow.index("      - name: Store compiler checkpoint"), workflow.index(step))
+        self.assertLess(workflow.index(step), workflow.index("      - name: Keep the final compiler as a repair seed"))
+        body = workflow.split(step, 1)[1].split("      - name:", 1)[0]
+        gate = "if: env.LLVM_FLAGS != '' && env.NATIVE_DEFAULTS == 'true'"
+        self.assertEqual(body.strip().splitlines()[0], gate)
+        self.assertIn("build-native-compiler.py --source source_repo --package release_pkg", body)
+        self.assertIn('--version "$VERSION_NO_V" --commit "$TARGET_COMMIT"', body)
+        check = "      - name: Build without LLVM from the final archive"
+        self.assertLess(workflow.index("      - name: Prepare Final Versioned Names"), workflow.index(check))
+        self.assertLess(workflow.index(check), workflow.index("      - name: Record verified platform assets"))
+        body = workflow.split(check, 1)[1].split("      - name:", 1)[0]
+        self.assertEqual(body.strip().splitlines()[0], gate)
+        self.assertIn('validate-default-package.py --archive "$archive"', body)
+        self.assertIn('python .github/scripts/test_default_package.py -v', workflow)
+
+
 class MachineSmoke(unittest.TestCase):
     def smoke(self, arch, elf_machine, linker, trace=""):
         with tempfile.TemporaryDirectory(prefix="white-ci-machine-") as temporary:
@@ -903,19 +1019,23 @@ class MachineSmoke(unittest.TestCase):
                     patch.object(machine.platform, "machine", return_value=arch):
                 with patch.object(validation, "command", side_effect=command):
                     validation.smoke("-O0")
-            return [args for args in calls if args[0] == validation.compiler and "--linker=white" in args]
+            return [args for args in calls if args[0] == validation.compiler
+                    and any(str(arg).startswith("--linker=") for arg in args)]
 
     def test_arm64_checks_elf_machine_and_links_only_program(self):
         calls = self.smoke("aarch64", 183, "white")
         self.assertEqual(len(calls), 1)
+        self.assertIn("--linker=white", calls[0])
         self.assertNotIn("-c", calls[0])
         self.assertNotIn("--emit-wir", calls[0])
         self.assertNotIn("-S", calls[0])
         with self.assertRaises(AssertionError):
             self.smoke("aarch64", 62, "white")
 
-    def test_x64_keeps_default_linker_and_elf_machine(self):
-        self.assertEqual(self.smoke("x86_64", 62, None), [])
+    def test_x64_selects_clang_explicitly_for_comparison(self):
+        calls = self.smoke("x86_64", 62, None)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--linker=clang", calls[0])
         with self.assertRaises(AssertionError):
             self.smoke("x86_64", 183, None)
 

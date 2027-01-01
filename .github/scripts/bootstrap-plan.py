@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 VERSION = re.compile(r"^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+LAST_LLVM_DEFAULT = "d319a8c9cf2b06de2cdd34de06178eba2059515f"
 ASSETS = {
     "windows-x64": "WhiteLanguage-Windows-x64-Portable-*.zip",
     "windows-x32": "WhiteLanguage-Windows-x32-Portable-*.zip",
@@ -32,6 +33,10 @@ def ancestor(repo, older, newer):
     return result.returncode == 0
 
 
+def native_defaults(repo, target):
+    return target != LAST_LLVM_DEFAULT and ancestor(repo, LAST_LLVM_DEFAULT, target)
+
+
 def load_route(repo, target, path):
     if path is None:
         return None
@@ -40,6 +45,13 @@ def load_route(repo, target, path):
         raise ValueError("Bootstrap routes must be keyed by final source commit.")
     target = commit(repo, target)
     route = routes.get(target)
+    # Untagged alpha4 builds need the same prerelease seed as the last LLVM build.
+    if route is None and LAST_LLVM_DEFAULT in routes and native_defaults(repo, target):
+        tag = "refs/tags/v0.3.8-alpha4"
+        if not git(repo, "tag", "--list", "v0.3.8-alpha4").stdout or ancestor(repo, target, tag):
+            route = routes[LAST_LLVM_DEFAULT]
+            if route.get("mode") != "linear" or route.get("release") != "v0.3.8-alpha3":
+                raise ValueError("Expected the linear bootstrap from v0.3.8-alpha3.")
     if route is None:
         return None
     if not isinstance(route, dict):
@@ -244,10 +256,12 @@ def main():
     commits = ordered_commits(args.source, source, target, route)
     hosts = native_platforms(args.source, target, args.build_operation)
     native = native_matrix(tag, args.build_matrix, hosts)
+    defaults = bool(native) and native_defaults(args.source, target)
     with args.github_output.open("a", encoding="utf-8") as stream:
         stream.write(f"bootstrap_tag={tag}\nsource_base_commit={source}\ntarget_commit={target}\n")
         stream.write(f"native_matrix={json.dumps(native)}\n")
         stream.write(f"native_platforms={json.dumps(hosts)}\n")
+        stream.write(f"native_defaults={json.dumps(defaults)}\n")
     summary = ["### Bootstrap plan", "", f"- Seed release: `{tag}`", f"- Seed source: `{source}`",
                f"- Target source: `{target}`", f"- Compiler generations to visit: {len(commits)}", "",
                "```text", *commits, "```", ""]

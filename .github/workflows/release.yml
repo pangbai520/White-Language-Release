@@ -55,6 +55,7 @@ jobs:
       matrix: ${{ steps.config.outputs.matrix }}
       native_matrix: ${{ steps.bootstrap.outputs.native_matrix }}
       native_platforms: ${{ steps.bootstrap.outputs.native_platforms }}
+      native_defaults: ${{ steps.bootstrap.outputs.native_defaults }}
       release_tag: ${{ steps.config.outputs.release_tag }}
       version: ${{ steps.config.outputs.version }}
       platform: ${{ steps.config.outputs.platform }}
@@ -177,6 +178,7 @@ jobs:
           python .github/scripts/test_bootstrap_routes.py -v
           python .github/scripts/test_macos_package.py -v
           python .github/scripts/test_release_assets.py -v
+          python .github/scripts/test_default_package.py -v
 
       - name: Select a compatible published bootstrap
         if: steps.config.outputs.release_tag != ''
@@ -220,6 +222,7 @@ jobs:
       TARGET_COMMIT: ${{ needs.prepare-release.outputs.target_commit }}
       SOURCE_BASE_COMMIT: ${{ needs.prepare-release.outputs.source_base_commit }}
       SEED_ASSET: ${{ matrix.seed_asset }}
+      NATIVE_DEFAULTS: ${{ needs.prepare-release.outputs.native_defaults }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -266,9 +269,11 @@ jobs:
             steps+=(--bootstrap-source "route/$revision")
           done < commits
           test "$(tail -1 commits)" = "$TARGET_COMMIT"
+          defaults=()
+          if [ "${NATIVE_DEFAULTS:-false}" = true ]; then defaults+=(--test-defaults); fi
           python -B -u .github/scripts/validate-machine.py --native-only --linker white \
             --source source_repo --seed-archive "$SEED_ASSET" --artifacts native-validation \
-            --levels O0 O2 Oz "${steps[@]}"
+            "${defaults[@]}" --levels O0 O2 Oz "${steps[@]}"
 
       - name: Store White bootstrap and test logs
         if: always()
@@ -365,6 +370,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       LLVM_FLAGS: ${{ contains(needs.prepare-release.outputs.native_matrix, matrix.os_name) && '--backend=llvm --linker=clang' || '' }}
+      NATIVE_DEFAULTS: ${{ needs.prepare-release.outputs.native_defaults }}
       TARGET_REF: ${{ needs.prepare-release.outputs.release_tag }}
       VERSION_NO_V: ${{ needs.prepare-release.outputs.version }}
       BOOTSTRAP_TAG: ${{ needs.prepare-release.outputs.bootstrap_tag }}
@@ -1302,6 +1308,15 @@ jobs:
           include-hidden-files: true
           retention-days: 7
 
+      - name: Bootstrap the release compiler with White
+        if: env.LLVM_FLAGS != '' && env.NATIVE_DEFAULTS == 'true'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          # A cache hit only restores the LLVM compiler.
+          python -B -u .github/scripts/build-native-compiler.py --source source_repo --package release_pkg \
+            --platform "${{ matrix.os_name }}" --version "$VERSION_NO_V" --commit "$TARGET_COMMIT"
+
       - name: Keep the final compiler as a repair seed
         shell: bash
         run: |
@@ -1742,6 +1757,21 @@ jobs:
           if [ -f "whitelang-${{ matrix.os_name }}.tar.gz" ]; then
             mv "whitelang-${{ matrix.os_name }}.tar.gz" "whitelang-${{ matrix.os_name }}-${VERSION}.tar.gz"
           fi
+
+      - name: Build without LLVM from the final archive
+        if: env.LLVM_FLAGS != '' && env.NATIVE_DEFAULTS == 'true'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.os_name }}
+        run: |
+          set -euo pipefail
+          archive="Output/whitelang-$PLATFORM-$VERSION_NO_V.tar.gz"
+          if [ "$PLATFORM" = windows-x64 ]; then
+            archive="Output/WhiteLanguage-Windows-x64-Portable-$VERSION_NO_V.zip"
+          fi
+          python -B -u .github/scripts/validate-default-package.py --archive "$archive" \
+            --platform "$PLATFORM" --source source_repo --commit "$TARGET_COMMIT" --version "$VERSION_NO_V"
 
       - name: "[macOS ARM64] Validate White linking from the final archive"
         if: matrix.os_name == 'macos-arm64'

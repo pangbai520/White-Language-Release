@@ -8,6 +8,7 @@ import subprocess
 import sys
 import textwrap
 import unittest
+from unittest.mock import patch
 
 import test_workflows as helpers
 
@@ -17,6 +18,29 @@ resume = helpers.load('bootstrap-resume')
 
 
 class Routes(helpers.History):
+    def test_alpha4_candidates_follow_alpha3_only_until_the_next_tag(self):
+        tag = 'v0.3.8-alpha3'
+        seed = self.change('src/wlc.wl', 'alpha3 seed')
+        self.git('tag', tag)
+        last = self.change('src/wlc.wl', 'last llvm default')
+        source = self.change('src/wlc.wl', 'native default')
+        candidate = self.change('README.md', 'candidate')
+        path = self.repo / 'routes.json'
+        path.write_text(json.dumps({last: dict(mode='linear', seed=seed, release=tag)}))
+        with patch.object(plan, 'LAST_LLVM_DEFAULT', last):
+            self.assertFalse(plan.native_defaults(self.repo, last))
+            self.assertTrue(plan.native_defaults(self.repo, candidate))
+            self.assertIsNone(plan.load_route(self.repo, seed, path))
+            route = plan.load_route(self.repo, candidate, path)
+            self.assertEqual(route['commits'], [last, source, candidate])
+            self.assertEqual(route['target'], candidate)
+            self.assertEqual(route['release'], tag)
+            self.git('tag', 'v0.3.8-alpha4')
+            self.assertEqual(plan.load_route(self.repo, candidate, path), route)
+            later = self.change('src/wlc.wl', 'after alpha4')
+            self.assertIsNone(plan.load_route(self.repo, later, path))
+            self.assertTrue(plan.native_defaults(self.repo, later))
+
     def test_native_hosts_follow_the_requested_matrix_and_keep_old_repairs(self):
         workflow = (SCRIPTS.parent / 'workflows/release.yml').read_text(encoding='utf-8')
         self.assertIn('name: White bootstrap and tests on ${{ matrix.os_name }}', workflow)
@@ -72,12 +96,14 @@ class Routes(helpers.History):
             }
             ''' + body
             env = dict(os.environ, TARGET_COMMIT=target, SOURCE_BASE_COMMIT=base, RUNNER_OS=host,
+                       NATIVE_DEFAULTS='true',
                        SEED_ASSET='seed.tar.gz', PYTHON=Path(sys.executable).as_posix())
             result = subprocess.run([bash, '-s'], cwd=root, env=env, input=script, text=True,
                                     capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             args = result.stdout.splitlines()
             self.assertIn('--native-only', args)
+            self.assertIn('--test-defaults', args)
             self.assertEqual(args[args.index('--linker') + 1], 'white')
             self.assertEqual(args[args.index('--levels')+1:args.index('--bootstrap-source')], ['O0', 'O2', 'Oz'])
             expected = ['route/' + middle] + ([] if host == 'Windows' else ['route/setenv'])

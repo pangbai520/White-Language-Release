@@ -14,6 +14,14 @@ import tarfile
 import zipfile
 
 
+TARGETS = {
+    "windows-x64": "x86_64-pc-windows-msvc",
+    "linux-x64": "x86_64-unknown-linux-gnu",
+    "linux-arm64": "aarch64-unknown-linux-gnu",
+    "macos-arm64": "arm64-apple-darwin",
+}
+
+
 def extract_seed(archive, directory):
     """Extract only the compiler. Each bootstrap step supplies its own std."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -78,11 +86,14 @@ class Validation:
         self.failed = 0
         self.failures = []
         self.levels = args.levels
-        self.linker_flags = ["--linker=" + args.linker] if args.linker else []
+        self.white_linker = args.linker == "white"
+        self.linker_flags = ["--linker=" + (args.linker or "clang")]
         self.boot_status = "not run"
         self.drivers = getattr(args, "drivers", False)
         self.hashes = {}
         self.native_only = getattr(args, "native_only", False)
+        self.test_defaults = getattr(args, "test_defaults", False)
+        self.test_flags = [] if self.test_defaults else ["--backend=machine", *self.linker_flags]
         self.interop_only = getattr(args, "interop_only", False)
         self.bootstrap_sources = getattr(args, "bootstrap_source", [])
         if self.native_only:
@@ -94,7 +105,8 @@ class Validation:
 
     def command(self, args, timeout=180, cwd=None, env=None):
         command = [str(arg) for arg in args]
-        native_compile = self.native_only and "--backend=machine" in command
+        default_build = self.test_defaults and command[0] == str(self.compiler) and "-o" in command and "--backend=machine" not in command
+        native_compile = self.native_only and (default_build or "--backend=machine" in command)
         if native_compile and "--verbose" not in command:
             command.append("--verbose")
         process = subprocess.run([sys.executable, str(self.deadline), str(timeout), *command],
@@ -107,6 +119,8 @@ class Validation:
             assert "Program: " not in output and "Using portable LLVM:" not in output, output
             if not process.returncode and "--emit-wir" not in command:
                 assert "Lowered source through the machine backend" in output, output
+                if default_build:
+                    assert {"backend: machine", "linker: white"} <= set(output.splitlines()), output
         return process.returncode, output
 
     def required(self, args, timeout=180, cwd=None, env=None):
@@ -137,6 +151,7 @@ class Validation:
             passed=self.passed, failed=self.failed, failures=self.failures, levels=self.levels,
             compiler=str(self.compiler),
             linker_flags=self.linker_flags,
+            test_flags=self.test_flags,
             machine_self_build=self.boot_status, sha256=self.hashes), indent=2), encoding="utf-8")
 
     def smoke(self, level):
@@ -152,7 +167,7 @@ class Validation:
         check_object(obj.read_bytes())
         trace = self.required([self.compiler, source, "--backend=machine", *self.linker_flags,
                                level, "--verbose", "-o", program])
-        if self.linker_flags:
+        if self.white_linker:
             assert "Lowered source through the machine backend" in trace and "Program: " not in trace, trace
         assert "PASS:" in self.required([program], 30)
         self.required([self.compiler, source, "--backend=machine", level, "--emit-wir", "-o", ir])
@@ -173,7 +188,7 @@ class Validation:
                            "-O2", "-o", compiler], 300, cwd=root, env=dict(self.env, WL_PATH=str(root)))
             self.compiler = compiler
 
-    def self_build(self):
+    def self_build(self, resources=()):
         self.boot_status = "failed"
         if self.native_only:
             self.bootstrap_to_target()
@@ -186,12 +201,13 @@ class Validation:
         previous = self.compiler
         for compiler in generations:
             compiler.unlink(missing_ok=True)
-            self.required([previous, "src/wlc.wl", "--backend=machine", *self.linker_flags, "-O2", "-o", compiler], 300)
+            self.required([previous, "src/wlc.wl", *resources, "--backend=machine", *self.linker_flags,
+                           "-O2", "-o", compiler], 300)
             self.required([compiler, "--version"], 30)
             previous = compiler
         # The published seed may emit different code. Compare the last two
         # generations built by compilers from the target source.
-        if sys.platform == "darwin" and self.linker_flags:
+        if sys.platform == "darwin" and self.white_linker:
             for path in generations:
                 self.required(["/usr/bin/codesign", "--verify", "--strict", path], 30)
         hashes = []
@@ -203,7 +219,7 @@ class Validation:
             hashes.append(hashlib.sha256(obj.read_bytes()).hexdigest())
         self.hashes["objects"] = hashes
         assert hashes[0] == hashes[1], f"Machine self-build objects differ: {hashes}"
-        if self.linker_flags:
+        if self.white_linker:
             images = [hashlib.sha256(path.read_bytes()).hexdigest() for path in generations[-2:]]
             self.hashes["executables"] = images
             assert images[0] == images[1], f"White-linked self-build executables differ: {images}"
@@ -216,7 +232,7 @@ class Validation:
     def positive(self, source, level):
         program = self.out / ("machine-test" + self.suffix)
         program.unlink(missing_ok=True)
-        self.required([self.compiler, source, "--backend=machine", *self.linker_flags, level, "-o", program])
+        self.required([self.compiler, source, *self.test_flags, level, "-o", program])
         assert "PASS:" in self.required([program], 60), "Program returned zero without PASS marker."
 
     def diagnostic(self, source, level):
@@ -226,7 +242,7 @@ class Validation:
         assert expected, f"Missing Expected Error: {source}"
         program = self.out / ("machine-diagnostic" + self.suffix)
         program.unlink(missing_ok=True)
-        status, output = self.command([self.compiler, source, "--backend=machine", *self.linker_flags, level, "-o", program])
+        status, output = self.command([self.compiler, source, *self.test_flags, level, "-o", program])
         # An unhashable Dict key can be rejected as a type error during WIR
         # lowering. The same fatal message is emitted at run time for NaN.
         static_error = any(line.startswith("TypeError: " + expected) for line in output.splitlines())
@@ -298,7 +314,6 @@ class Validation:
         assert self.compiler.is_file(), self.compiler
         if self.native_only:
             assert (self.source / "std").is_dir() and not (self.source / "tools/llvm").exists(), self.source
-            # --version --verbose invokes clang --version, even on a native build.
             self.check("White self-bootstrap fixed point", self.self_build)
             if self.failed:
                 return 1
@@ -341,6 +356,7 @@ def main():
     parser.add_argument("--clang", type=Path)
     parser.add_argument("--linker", choices=["white"], help="Use the White linker for linked test programs.")
     parser.add_argument("--drivers", action="store_true", help="Run native ABI and linker driver tests once.")
+    parser.add_argument("--test-defaults", action="store_true", help="Omit backend and linker flags in language and diagnostic tests.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--native-only", action="store_true", help="Bootstrap and run pure White tests without Clang.")
     mode.add_argument("--interop-only", action="store_true", help="Check the package and FFI without repeating language tests.")
@@ -350,6 +366,8 @@ def main():
     args = parser.parse_args()
     if args.native_only and (args.linker != "white" or args.clang or args.drivers or args.std_root):
         parser.error("--native-only requires --linker white and source std without Clang or ABI drivers")
+    if args.test_defaults and not args.native_only:
+        parser.error("--test-defaults requires --native-only")
     if (args.bootstrap_source or args.seed_archive) and not args.native_only:
         parser.error("--bootstrap-source and --seed-archive require --native-only")
     if args.seed_archive:
